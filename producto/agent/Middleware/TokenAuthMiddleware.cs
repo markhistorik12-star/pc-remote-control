@@ -67,6 +67,7 @@ public class TokenAuthMiddleware
             token = authHeader["Bearer ".Length..].Trim();
         }
         else if ((path.StartsWith("/api/apps/icon/", StringComparison.Ordinal) ||
+                  (path == "/api/files/download" && HttpMethods.IsGet(context.Request.Method)) ||
                   (path == "/api/desktop/ws" && context.WebSockets.IsWebSocketRequest)) &&
                  context.Request.Query.TryGetValue("token", out var qToken))
         {

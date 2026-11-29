@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -76,6 +77,7 @@ public static class Program
         var notepadService = new NotepadService();
         var steamService = new SteamService();
         var desktopService = new RemoteDesktopService();
+        var fileTransferService = new FileTransferService();
 
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
@@ -84,6 +86,15 @@ public static class Program
         });
         builder.Logging.ClearProviders();
 
+        builder.WebHost.ConfigureKestrel(k =>
+        {
+            k.Limits.MaxRequestBodySize = FileTransferService.MaxUploadBytes + (4 * 1024 * 1024);
+        });
+        builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(o =>
+        {
+            o.MultipartBodyLengthLimit = FileTransferService.MaxUploadBytes + (4 * 1024 * 1024);
+        });
+
         builder.Services.AddSingleton(configService);
         builder.Services.AddSingleton(appsService);
         builder.Services.AddSingleton(processService);
@@ -91,6 +102,7 @@ public static class Program
         builder.Services.AddSingleton(notepadService);
         builder.Services.AddSingleton(steamService);
         builder.Services.AddSingleton(desktopService);
+        builder.Services.AddSingleton(fileTransferService);
 
         builder.Services.AddCors(options =>
         {

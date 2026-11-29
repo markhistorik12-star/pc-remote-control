@@ -211,6 +211,150 @@ public sealed class SecurityAndServicesTests : IDisposable
         Assert.Equal(StatusCodes.Status401Unauthorized, nonWsCtx.Response.StatusCode);
     }
 
+    [Fact]
+    public void InstalledAppsService_FiltersOutUninstalledSteamGamesAndDeadExecutables()
+    {
+        var steamAppsDir = Path.Combine(_tempDir, "steamapps");
+        var installedGameDir = Path.Combine(steamAppsDir, "common", "InstalledGame");
+        Directory.CreateDirectory(installedGameDir);
+        File.WriteAllText(Path.Combine(installedGameDir, "game.exe"), "stub");
+
+        var installedAcf = """
+            "AppState"
+            {
+                "appid" "730"
+                "name" "Counter-Strike 2"
+                "StateFlags" "4"
+                "installdir" "InstalledGame"
+            }
+            """;
+        var uninstalledAcfMissingDir = """
+            "AppState"
+            {
+                "appid" "1938090"
+                "name" "Call of Duty"
+                "StateFlags" "4"
+                "installdir" "Call of Duty HQ"
+            }
+            """;
+        var uninstalledAcfBadState = """
+            "AppState"
+            {
+                "appid" "1938090"
+                "name" "Call of Duty"
+                "StateFlags" "2"
+                "installdir" "InstalledGame"
+            }
+            """;
+
+        Assert.True(InstalledAppsService.IsSteamManifestInstalled(installedAcf, steamAppsDir));
+        Assert.False(InstalledAppsService.IsSteamManifestInstalled(uninstalledAcfMissingDir, steamAppsDir));
+        Assert.False(InstalledAppsService.IsSteamManifestInstalled(uninstalledAcfBadState, steamAppsDir));
+
+        // KnownFolder GUID path resolution (ProgramFilesX86)
+        var resolved = InstalledAppsService.TryResolveAppsFolderFilePath(
+            @"{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\NonExistentApp\fake.exe");
+        Assert.NotNull(resolved);
+        Assert.EndsWith(@"NonExistentApp\fake.exe", resolved, StringComparison.OrdinalIgnoreCase);
+
+        // Saved/custom entry validation drops uninstalled Steam games and missing .exe files
+        var installedSteamSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "730" };
+        var deadSteamEntry = new PCRemote.Agent.Models.SavedAppEntry(
+            "dead1", "Call of Duty", "steam://rungameid/1938090", "", "", "game");
+        var liveSteamEntry = new PCRemote.Agent.Models.SavedAppEntry(
+            "live1", "CS2", "steam://rungameid/730", "", "", "game");
+        var deadExeEntry = new PCRemote.Agent.Models.SavedAppEntry(
+            "dead2", "Removed App", Path.Combine(_tempDir, "missing.exe"), Path.Combine(_tempDir, "missing.exe"), "", "standard");
+
+        Assert.False(InstalledAppsService.IsEntryStillInstalled(deadSteamEntry, installedSteamSet));
+        Assert.True(InstalledAppsService.IsEntryStillInstalled(liveSteamEntry, installedSteamSet));
+        Assert.False(InstalledAppsService.IsEntryStillInstalled(deadExeEntry, installedSteamSet));
+    }
+
+    [Fact]
+    public void InstalledAppsService_PortExeFilter_BlocksInstallersAndHelpers_AllowsMainPortBinaries()
+    {
+        Assert.True(InstalledAppsService.IsHelperOrInstallerExe(@"G:\Jueguitos\BT4decomp\BT4decomp-setup.exe"));
+        Assert.True(InstalledAppsService.IsHelperOrInstallerExe(@"G:\Jueguitos\BT4decomp\tbo\setup\gh.exe"));
+        Assert.True(InstalledAppsService.IsHelperOrInstallerExe(@"G:\Jueguitos\Redist\vc_redist.x64.exe"));
+        Assert.True(InstalledAppsService.IsHelperOrInstallerExe(@"G:\Jueguitos\Game\Uninstall.exe"));
+
+        Assert.False(InstalledAppsService.IsHelperOrInstallerExe(@"G:\Jueguitos\BT4decomp\BT4decomp.exe"));
+        Assert.False(InstalledAppsService.IsHelperOrInstallerExe(@"G:\Jueguitos\BT3Godot\BT3Rebuild.exe"));
+        Assert.False(InstalledAppsService.IsHelperOrInstallerExe(@"G:\Jueguitos\Play3\rpcs3.exe"));
+    }
+
+    [Fact]
+    public void ProcessControlService_IsAppRunning_DetectsPortsSteamExplorerUwpAndLauncherGamesAccurately()
+    {
+        var snapshot = new RunningAppsSnapshot(
+            ProcessNames: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "BT4decomp", "brave", "Discord", "explorer", "msedge", "CalculatorApp", "RiotClientServices"
+            },
+            VisibleWindowProcessNames: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "BT4decomp", "brave"
+            },
+            VisibleWindowTitles: ["BT4decomp", "Nueva pestaña - Brave"],
+            RunningSteamAppIds: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "730" },
+            HasExplorerFolderWindow: false
+        );
+
+        var bt4Port = new PCRemote.Agent.Models.SavedAppEntry(
+            "p1", "BT4decomp", @"G:\Jueguitos\BT4decomp\BT4decomp.exe", @"G:\Jueguitos\BT4decomp\BT4decomp.exe", "", "port");
+        Assert.True(ProcessControlService.IsAppRunning(bt4Port, snapshot));
+
+        var discordTray = new PCRemote.Agent.Models.SavedAppEntry(
+            "d1", "Discord", @"C:\Users\Acer\AppData\Local\Discord\Update.exe", @"C:\Users\Acer\AppData\Local\Discord\Update.exe", "--processStart Discord.exe", "standard");
+        Assert.True(ProcessControlService.IsAppRunning(discordTray, snapshot));
+
+        var cs2Steam = new PCRemote.Agent.Models.SavedAppEntry(
+            "s1", "Counter-Strike 2", "steam://rungameid/730", "", "", "game");
+        Assert.True(ProcessControlService.IsAppRunning(cs2Steam, snapshot));
+
+        var closedSteam = new PCRemote.Agent.Models.SavedAppEntry(
+            "s2", "Deadlock", "steam://rungameid/1422450", "", "", "game");
+        Assert.False(ProcessControlService.IsAppRunning(closedSteam, snapshot));
+
+        // Explorer shell is always running, so File Explorer must report false unless a folder window is open
+        var explorerApp = new PCRemote.Agent.Models.SavedAppEntry(
+            "e1", "Explorador de archivos", @"C:\Windows\explorer.exe", @"C:\Windows\explorer.exe", "", "standard");
+        Assert.False(ProcessControlService.IsAppRunning(explorerApp, snapshot));
+        Assert.True(ProcessControlService.IsAppRunning(explorerApp, snapshot with { HasExplorerFolderWindow = true }));
+
+        // Headless Edge Startup Boost & cloaked suspended CalculatorApp must NOT report running without a visible window
+        var edgeApp = new PCRemote.Agent.Models.SavedAppEntry(
+            "b1", "Microsoft Edge", @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "", "browser");
+        Assert.False(ProcessControlService.IsAppRunning(edgeApp, snapshot));
+
+        var calcApp = new PCRemote.Agent.Models.SavedAppEntry(
+            "c1", "Calculadora", @"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "", "", "standard");
+        Assert.False(ProcessControlService.IsAppRunning(calcApp, snapshot));
+
+        // Riot product-dispatched games must NOT light up just because RiotClientServices is in background
+        var valorantApp = new PCRemote.Agent.Models.SavedAppEntry(
+            "v1", "VALORANT", @"C:\Riot Games\Riot Client\RiotClientServices.exe", @"C:\Riot Games\Riot Client\RiotClientServices.exe", "--launch-product=valorant --launch-patchline=live", "port");
+        Assert.False(ProcessControlService.IsAppRunning(valorantApp, snapshot));
+
+        var valorantLiveProcs = new HashSet<string>(snapshot.ProcessNames, StringComparer.OrdinalIgnoreCase) { "VALORANT-Win64-Shipping" };
+        Assert.True(ProcessControlService.IsAppRunning(valorantApp, snapshot with { ProcessNames = valorantLiveProcs }));
+    }
+
+    [Theory]
+    [InlineData("brave", "--incognito")]
+    [InlineData("chrome", "--incognito")]
+    [InlineData("vivaldi", "--incognito")]
+    [InlineData("msedge", "--inprivate")]
+    [InlineData("firefox", "-private-window")]
+    [InlineData("zen", "-private-window")]
+    [InlineData("opera", "--private")]
+    [InlineData("opera_gx", "--private")]
+    public void UniversalBrowserService_GetIncognitoFlag_MapsEveryMajorBrowser(string procName, string expectedFlag)
+    {
+        Assert.Equal(expectedFlag, UniversalBrowserService.GetIncognitoFlag(procName));
+    }
+
     private static DefaultHttpContext CreateHttpContext(
         string method,
         string path,

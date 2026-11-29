@@ -4,6 +4,7 @@ import {
   parseQrPairingString,
   getAppIconUrl,
   getDesktopWsUrl,
+  getFileDownloadUrl,
   checkHealth,
   openApp,
 } from '../api';
@@ -64,6 +65,13 @@ describe('API Security & Validation', () => {
     );
     expect(getDesktopWsUrl('192.168.0.10/evil', 5050, 'ABC234')).toBe('');
     expect(getDesktopWsUrl('192.168.0.10', 5050, '')).toBe('');
+
+    const dlUrl = getFileDownloadUrl('192.168.0.10', 5050, 'ABC234', 'downloads', 'Mis Fotos/foto 1.jpg');
+    expect(dlUrl).toBe(
+      'http://192.168.0.10:5050/api/files/download?root=downloads&path=Mis+Fotos%2Ffoto+1.jpg&token=ABC234'
+    );
+    expect(getFileDownloadUrl('192.168.0.10/bad', 5050, 'ABC234', 'downloads', 'a.txt')).toBe('');
+    expect(getFileDownloadUrl('192.168.0.10', 5050, 'ABC234', 'downloads', '')).toBe('');
   });
 
   it('sends GET requests without body and attaches Bearer header', async () => {

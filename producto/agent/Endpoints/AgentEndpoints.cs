@@ -10,11 +10,13 @@ public static class AgentEndpoints
     public record AppActionRequest(string Id);
     public record SaveSelectedAppsRequest(List<string> SelectedIds);
     public record AddCustomAppRequest(string Name, string ExePath);
-    public record BrowserNavigateRequest(string? BrowserId, string Query);
+    public record AddCustomFolderRequest(string? FolderPath);
+    public record BrowserNavigateRequest(string? BrowserId, string Query, bool? Incognito = false);
     public record BrowserActionRequest(string? BrowserId, string Action);
     public record NotepadSaveRequest(string? FileName, string? Content, string? Location, bool? OpenInNotepad);
     public record NotepadPreviewRequest(string? Content);
     public record SteamLaunchRequest(string AccountName);
+    public record OpenFolderRequest(string? Root, string? Path);
 
     public static void MapAgentEndpoints(this WebApplication app)
     {
@@ -34,7 +36,7 @@ public static class AgentEndpoints
             Results.Ok(new
             {
                 product = "PCRemoteHub",
-                version = "1.5.1",
+                version = "1.6.0",
                 hostname = Environment.MachineName,
                 ip = AgentConfigService.GetPrimaryLanIp(),
                 port = cfg.GetPort()
@@ -73,17 +75,23 @@ public static class AgentEndpoints
             return Results.Ok(new ApiResponse(true, "Suspendiendo el equipo"));
         });
 
-        // Dynamic Apps & Cached Icon endpoints
-        app.MapGet("/api/apps/selected", (InstalledAppsService appsSvc) =>
+        // Dynamic Apps, Running Status & Cached Icon endpoints
+        app.MapGet("/api/apps/selected", (InstalledAppsService appsSvc, ProcessControlService procSvc) =>
         {
-            var apps = appsSvc.GetSelectedAppsList();
+            var apps = procSvc.AttachRunningState(appsSvc.GetSelectedAppsList());
             return Results.Ok(new { success = true, apps });
         });
 
-        app.MapGet("/api/apps/catalog", (HttpContext ctx, InstalledAppsService appsSvc) =>
+        app.MapGet("/api/apps/running", (ProcessControlService procSvc) =>
+        {
+            var runningIds = procSvc.GetRunningAppIds();
+            return Results.Ok(new { success = true, runningIds });
+        });
+
+        app.MapGet("/api/apps/catalog", (HttpContext ctx, InstalledAppsService appsSvc, ProcessControlService procSvc) =>
         {
             var refresh = ctx.Request.Query.ContainsKey("refresh");
-            var apps = appsSvc.GetFullCatalog(forceRefresh: refresh);
+            var apps = procSvc.AttachRunningState(appsSvc.GetFullCatalog(forceRefresh: refresh));
             return Results.Ok(new { success = true, apps });
         });
 
@@ -98,20 +106,36 @@ public static class AgentEndpoints
             return Results.File(png, "image/png");
         });
 
-        app.MapPost("/api/apps/custom", (AddCustomAppRequest req, InstalledAppsService appsSvc) =>
+        app.MapPost("/api/apps/custom", (AddCustomAppRequest req, InstalledAppsService appsSvc, ProcessControlService procSvc) =>
         {
             if (string.IsNullOrWhiteSpace(req.ExePath))
                 return Results.BadRequest(new ApiResponse(false, "Ingresa la ruta del archivo .exe"));
 
             var (ok, msg, added) = appsSvc.AddCustomExe(req.Name ?? "", req.ExePath);
-            return ok
-                ? Results.Ok(new { success = true, message = msg, app = added })
-                : Results.BadRequest(new ApiResponse(false, msg));
+            if (!ok || added is null)
+                return Results.BadRequest(new ApiResponse(false, msg));
+
+            var enriched = procSvc.AttachRunningState([added])[0];
+            return Results.Ok(new { success = true, message = msg, app = enriched });
+        });
+
+        app.MapPost("/api/apps/custom-folder", (AddCustomFolderRequest req, InstalledAppsService appsSvc, ProcessControlService procSvc) =>
+        {
+            if (string.IsNullOrWhiteSpace(req.FolderPath))
+                return Results.BadRequest(new ApiResponse(false, "Ingresa la ruta de la carpeta"));
+
+            var (ok, msg, catalog) = appsSvc.AddCustomFolderAndScan(req.FolderPath);
+            if (!ok)
+                return Results.BadRequest(new ApiResponse(false, msg));
+
+            var enriched = procSvc.AttachRunningState(catalog);
+            return Results.Ok(new { success = true, message = msg, apps = enriched });
         });
 
         app.MapPost("/api/apps/selected", (
             SaveSelectedAppsRequest req,
             InstalledAppsService appsSvc,
+            ProcessControlService procSvc,
             AgentConfigService cfg) =>
         {
             var wanted = (req.SelectedIds ?? []).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -122,7 +146,7 @@ public static class AgentEndpoints
                 .ToList();
 
             cfg.SaveSelectedApps(toSave);
-            var updated = appsSvc.GetSelectedAppsList();
+            var updated = procSvc.AttachRunningState(appsSvc.GetSelectedAppsList());
             return Results.Ok(new { success = true, message = "Lista de aplicaciones actualizada", apps = updated });
         });
 
@@ -154,7 +178,7 @@ public static class AgentEndpoints
             if (string.IsNullOrWhiteSpace(req.Query))
                 return Results.BadRequest(new ApiResponse(false, "Ingresa una URL o búsqueda"));
 
-            var (ok, msg) = browserSvc.Navigate(req.BrowserId, req.Query);
+            var (ok, msg) = browserSvc.Navigate(req.BrowserId, req.Query, req.Incognito ?? false);
             return ok
                 ? Results.Ok(new ApiResponse(true, msg))
                 : Results.BadRequest(new ApiResponse(false, msg));
@@ -258,6 +282,60 @@ public static class AgentEndpoints
 
             using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
             await desktopSvc.HandleWebSocketSessionAsync(ws, monitor, quality, maxWidth, fps, lifetime.ApplicationStopping);
+        });
+
+        // Bidirectional File Transfer endpoints (Phone <-> PC)
+        app.MapGet("/api/files/list", (HttpContext ctx, FileTransferService fileSvc) =>
+        {
+            var root = ctx.Request.Query["root"].FirstOrDefault() ?? "downloads";
+            var path = ctx.Request.Query["path"].FirstOrDefault() ?? "";
+            var result = fileSvc.ListDirectory(root, path);
+            return result.Success
+                ? Results.Ok(result)
+                : Results.BadRequest(new ApiResponse(false, result.Message));
+        });
+
+        app.MapPost("/api/files/upload", async (HttpContext ctx, FileTransferService fileSvc, CancellationToken ct) =>
+        {
+            if (!ctx.Request.HasFormContentType)
+                return Results.BadRequest(new ApiResponse(false, "Se esperaba un archivo (multipart/form-data)"));
+
+            var form = await ctx.Request.ReadFormAsync(ct);
+            var file = form.Files.GetFile("file") ?? form.Files.FirstOrDefault();
+            if (file is null || file.Length == 0)
+                return Results.BadRequest(new ApiResponse(false, "Selecciona un archivo válido para enviar"));
+
+            var root = form["root"].FirstOrDefault() ?? "received";
+            var subPath = form["path"].FirstOrDefault() ?? "";
+
+            await using var stream = file.OpenReadStream();
+            var result = await fileSvc.SaveUploadedFileAsync(root, subPath, file.FileName, stream, file.Length, ct);
+            Program.TrimMemory();
+            return result.Success
+                ? Results.Ok(result)
+                : Results.BadRequest(new ApiResponse(false, result.Message));
+        }).DisableAntiforgery();
+
+        app.MapGet("/api/files/download", (HttpContext ctx, FileTransferService fileSvc) =>
+        {
+            var root = ctx.Request.Query["root"].FirstOrDefault() ?? "downloads";
+            var path = ctx.Request.Query["path"].FirstOrDefault() ?? "";
+            var (found, fullPath, fileName, contentType) = fileSvc.TryGetDownloadFile(root, path);
+            if (!found || fullPath is null || fileName is null)
+            {
+                return Results.NotFound(new ApiResponse(false, "Archivo no encontrado"));
+            }
+
+            ctx.Response.Headers.CacheControl = "no-store";
+            return Results.File(fullPath, contentType, fileDownloadName: fileName, enableRangeProcessing: true);
+        });
+
+        app.MapPost("/api/files/open-folder", (OpenFolderRequest req, FileTransferService fileSvc) =>
+        {
+            var (ok, msg) = fileSvc.OpenFolderInExplorer(req.Root, req.Path);
+            return ok
+                ? Results.Ok(new ApiResponse(true, msg))
+                : Results.BadRequest(new ApiResponse(false, msg));
         });
     }
 }

@@ -28,8 +28,10 @@ internal static class Program
             _ = DwmSetWindowAttribute(handle, 20, ref dark, sizeof(int));
             int roundCorners = 2;
             _ = DwmSetWindowAttribute(handle, 33, ref roundCorners, sizeof(int));
-            int captionColor = 0x00170E0A;
+            int captionColor = 0x000B0909;
             _ = DwmSetWindowAttribute(handle, 35, ref captionColor, sizeof(int));
+            int borderColor = 0x00352927;
+            _ = DwmSetWindowAttribute(handle, 34, ref borderColor, sizeof(int));
         }
         catch { }
     }
@@ -300,8 +302,14 @@ internal sealed class InstallerForm : Form
     private readonly ToggleOptionRow _autoStartToggle;
     private readonly PrimaryActionButton _installBtn;
     private int _progress = 0;
-    private string _statusText = "Instalación rápida en 1 clic • No requiere .NET adicional";
+    private string _statusText = "Instalación rápida en 1 clic • Sin dependencias externas";
     private bool _installing;
+
+    private static readonly Color BgCanvas = Color.FromArgb(9, 9, 11);       // #09090B
+    private static readonly Color BgCard = Color.FromArgb(18, 19, 24);       // #121318
+    private static readonly Color BorderSubtle = Color.FromArgb(39, 41, 53); // #272935
+    private static readonly Color TextPrimary = Color.FromArgb(248, 250, 252);
+    private static readonly Color TextMuted = Color.FromArgb(148, 163, 184);
 
     public InstallerForm()
     {
@@ -327,36 +335,37 @@ internal sealed class InstallerForm : Form
         }
         catch { }
 
+        AutoScaleMode = AutoScaleMode.None;
         Text = "Instalador — PC Remote Hub";
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         MinimizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(460, 445);
-        BackColor = Color.FromArgb(10, 14, 23);
-        ForeColor = Color.FromArgb(241, 245, 249);
+        ClientSize = new Size(516, 496);
+        BackColor = BgCanvas;
+        ForeColor = TextPrimary;
         Font = new Font("Segoe UI", 9.5f);
 
         _firewallToggle = new ToggleOptionRow(
             "Configurar Firewall automáticamente",
-            "Habilita la conexión local segura en el puerto TCP 5050",
+            "Permite la conexión Wi-Fi local segura en el puerto TCP 5050",
             defaultChecked: true)
         {
-            Bounds = new Rectangle(28, 212, 404, 56)
+            Bounds = new Rectangle(28, 256, 460, 56)
         };
 
         _autoStartToggle = new ToggleOptionRow(
-            "Iniciar junto con Windows",
+            "Iniciar automáticamente con Windows",
             "Se ejecuta en segundo plano junto al reloj al encender el PC",
             defaultChecked: true)
         {
-            Bounds = new Rectangle(28, 276, 404, 56)
+            Bounds = new Rectangle(28, 322, 460, 56)
         };
 
         _installBtn = new PrimaryActionButton
         {
             Text = "Instalar y Mostrar Código QR",
-            Bounds = new Rectangle(28, 376, 404, 48)
+            Bounds = new Rectangle(28, 424, 460, 48)
         };
         _installBtn.Click += OnInstallClick;
 
@@ -374,96 +383,126 @@ internal sealed class InstallerForm : Form
         base.OnPaint(e);
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
-        // Top ambient gradient
-        using (var topGlow = new LinearGradientBrush(
-            new Rectangle(0, 0, Width, 140),
-            Color.FromArgb(45, 37, 99, 235),
-            Color.FromArgb(0, 10, 14, 23),
-            90f))
+        // Subtle radial ambient glow
+        using (var glowPath = new GraphicsPath())
         {
-            g.FillRectangle(topGlow, 0, 0, Width, 140);
+            glowPath.AddEllipse(-60, -110, 440, 260);
+            using var pgb = new PathGradientBrush(glowPath)
+            {
+                CenterColor = Color.FromArgb(38, 59, 130, 246),
+                SurroundColors = [Color.FromArgb(0, 9, 9, 11)]
+            };
+            g.FillPath(pgb, glowPath);
         }
 
         if (_brandBitmap != null)
         {
-            g.DrawImage(_brandBitmap, new Rectangle(28, 22, 50, 50));
+            g.DrawImage(_brandBitmap, new Rectangle(28, 22, 48, 48));
         }
 
-        using (var titleFont = new Font("Segoe UI Semibold", 16f, FontStyle.Bold))
-        using (var whiteBrush = new SolidBrush(Color.White))
+        using (var titleFont = new Font("Segoe UI Semibold", 15.5f, FontStyle.Bold))
+        using (var whiteBrush = new SolidBrush(TextPrimary))
         {
-            g.DrawString("PC Remote Hub", titleFont, whiteBrush, 90, 20);
-        }
+            var title = "PC Remote Hub";
+            g.DrawString(title, titleFont, whiteBrush, 88, 19);
+            var titleSz = g.MeasureString(title, titleFont);
 
-        // Version badge
-        var verRect = new Rectangle(256, 25, 48, 22);
-        using (var verPath = Program.RoundedRect(verRect, 11))
-        using (var verFill = new SolidBrush(Color.FromArgb(35, 56, 189, 248)))
-        using (var verBorder = new Pen(Color.FromArgb(80, 56, 189, 248), 1f))
-        using (var verFont = new Font("Segoe UI Semibold", 8f, FontStyle.Bold))
-        using (var verText = new SolidBrush(Color.FromArgb(125, 211, 252)))
-        {
+            // Dynamic version badge placed safely after title
+            var verRect = new Rectangle(88 + (int)titleSz.Width + 8, 24, 46, 22);
+            using var verPath = Program.RoundedRect(verRect, 11);
+            using var verFill = new SolidBrush(Color.FromArgb(30, 56, 189, 248));
+            using var verBorder = new Pen(Color.FromArgb(75, 56, 189, 248), 1f);
+            using var verFont = new Font("Segoe UI Semibold", 8f, FontStyle.Bold);
+            using var verText = new SolidBrush(Color.FromArgb(125, 211, 252));
             g.FillPath(verFill, verPath);
             g.DrawPath(verBorder, verPath);
-            g.DrawString("v1.4", verFont, verText, verRect.X + 11, verRect.Y + 3);
+            var sfCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            g.DrawString("v1.6", verFont, verText, verRect, sfCenter);
         }
 
-        using (var subFont = new Font("Segoe UI", 9f))
-        using (var subBrush = new SolidBrush(Color.FromArgb(148, 163, 184)))
+        using (var subFont = new Font("Segoe UI", 8.8f))
+        using (var subBrush = new SolidBrush(TextMuted))
         {
-            g.DrawString("Controla tus programas, energía y navegador desde Android", subFont, subBrush, 91, 50);
+            g.DrawString("Controla escritorio, archivos, apps y navegadores desde Android", subFont, subBrush, 89, 50);
         }
 
-        // Feature highlights card
-        var featCard = new Rectangle(28, 90, 404, 108);
-        using (var cardPath = Program.RoundedRect(featCard, 14))
-        using (var cardFill = new SolidBrush(Color.FromArgb(17, 24, 39)))
-        using (var cardBorder = new Pen(Color.FromArgb(35, 48, 74), 1f))
+        // 2x2 Bento Feature Grid
+        var features = new (string Title, string Desc)[]
         {
-            g.FillPath(cardFill, cardPath);
-            g.DrawPath(cardBorder, cardPath);
-        }
-
-        var features = new[]
-        {
-            "Detecta automáticamente tus programas e iconos reales",
-            "Control universal de Chrome, Edge, Brave, Firefox y Steam",
-            "Vinculación rápida por Wi-Fi o escaneando código QR"
+            ("Escritorio en Vivo", "Pantalla, ratón, teclado y zoom"),
+            ("Archivos PC ↔ Móvil", "Envío directo y puente PC a PC"),
+            ("Control Navegadores", "Búsqueda, pestañas e incógnito"),
+            ("Ultra Ligero (~7 MB)", "Consumo mínimo en segundo plano")
         };
-        using (var checkFont = new Font("Segoe UI Semibold", 9f, FontStyle.Bold))
-        using (var featFont = new Font("Segoe UI", 8.8f))
-        using (var checkBrush = new SolidBrush(Color.FromArgb(52, 211, 153)))
-        using (var featBrush = new SolidBrush(Color.FromArgb(203, 213, 225)))
+
+        Color[] dotColors =
+        [
+            Color.FromArgb(56, 189, 248),
+            Color.FromArgb(16, 185, 129),
+            Color.FromArgb(168, 85, 247),
+            Color.FromArgb(245, 158, 11)
+        ];
+
+        int cardW = 224;
+        int cardH = 66;
+        int gapX = 12;
+        int gapY = 12;
+        int startX = 28;
+        int startY = 92;
+
+        using var fTitleFont = new Font("Segoe UI Semibold", 9.2f, FontStyle.Bold);
+        using var fDescFont = new Font("Segoe UI", 8f);
+        using var fTitleBrush = new SolidBrush(TextPrimary);
+        using var fDescBrush = new SolidBrush(TextMuted);
+
+        for (int i = 0; i < features.Length; i++)
         {
-            for (int i = 0; i < features.Length; i++)
-            {
-                int y = featCard.Y + 14 + (i * 28);
-                g.DrawString("✓", checkFont, checkBrush, featCard.X + 16, y);
-                g.DrawString(features[i], featFont, featBrush, featCard.X + 38, y);
-            }
+            int col = i % 2;
+            int row = i / 2;
+            var cardRect = new Rectangle(startX + col * (cardW + gapX), startY + row * (cardH + gapY), cardW, cardH);
+
+            using var cPath = Program.RoundedRect(cardRect, 13);
+            using var cFill = new SolidBrush(BgCard);
+            using var cBorder = new Pen(BorderSubtle, 1f);
+            g.FillPath(cFill, cPath);
+            g.DrawPath(cBorder, cPath);
+
+            using var dotBrush = new SolidBrush(dotColors[i]);
+            g.FillEllipse(dotBrush, cardRect.X + 14, cardRect.Y + 17, 8, 8);
+
+            g.DrawString(features[i].Title, fTitleFont, fTitleBrush, cardRect.X + 29, cardRect.Y + 12);
+            g.DrawString(features[i].Desc, fDescFont, fDescBrush, cardRect.X + 14, cardRect.Y + 37);
         }
 
-        // Status text & progress bar
+        // Status text & rounded pill progress bar
         using (var statusFont = new Font("Segoe UI", 8.5f))
-        using (var statusBrush = new SolidBrush(_installing ? Color.FromArgb(56, 189, 248) : Color.FromArgb(100, 116, 139)))
+        using (var statusBrush = new SolidBrush(_installing ? Color.FromArgb(56, 189, 248) : Color.FromArgb(113, 128, 150)))
         {
-            g.DrawString(_statusText, statusFont, statusBrush, 30, 344);
+            g.DrawString(_statusText, statusFont, statusBrush, 30, 392);
         }
 
         if (_installing)
         {
-            var barBg = new Rectangle(28, 364, 404, 5);
-            using var bgBrush = new SolidBrush(Color.FromArgb(30, 41, 59));
-            g.FillRectangle(bgBrush, barBg);
+            using var pctFont = new Font("Consolas", 8.5f, FontStyle.Bold);
+            using var pctBrush = new SolidBrush(Color.FromArgb(125, 211, 252));
+            var sfRight = new StringFormat { Alignment = StringAlignment.Far };
+            g.DrawString($"{_progress}%", pctFont, pctBrush, new RectangleF(30, 392, 456, 16), sfRight);
 
-            int fillW = (int)(404 * (_progress / 100.0));
-            if (fillW > 4)
+            var barBg = new Rectangle(28, 411, 460, 6);
+            using var bgPath = Program.RoundedRect(barBg, 3);
+            using var bgBrush = new SolidBrush(Color.FromArgb(30, 33, 44));
+            g.FillPath(bgBrush, bgPath);
+
+            int fillW = (int)(460 * (_progress / 100.0));
+            if (fillW > 8)
             {
-                var barFg = new Rectangle(28, 364, fillW, 5);
-                using var fgBrush = new LinearGradientBrush(barFg, Color.FromArgb(37, 99, 235), Color.FromArgb(52, 211, 153), 0f);
-                g.FillRectangle(fgBrush, barFg);
+                var barFg = new Rectangle(28, 411, fillW, 6);
+                using var fgPath = Program.RoundedRect(barFg, 3);
+                using var fgBrush = new LinearGradientBrush(barFg, Color.FromArgb(37, 99, 235), Color.FromArgb(16, 185, 129), 0f);
+                g.FillPath(fgBrush, fgPath);
             }
         }
     }
@@ -496,7 +535,7 @@ internal sealed class InstallerForm : Form
             });
 
             _installBtn.UseSuccess = true;
-            _installBtn.Text = "✓ ¡Instalado con éxito!";
+            _installBtn.Text = "✓  ¡Instalado con éxito!";
             _installBtn.Invalidate();
             await Task.Delay(750);
             Close();
@@ -564,9 +603,9 @@ internal sealed class ToggleOptionRow : Control
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
         var rect = new Rectangle(0, 0, Width - 1, Height - 1);
-        using var path = Program.RoundedRect(rect, 12);
-        var bg = _hovered && Enabled ? Color.FromArgb(24, 34, 56) : Color.FromArgb(17, 24, 39);
-        var borderCol = Checked ? Color.FromArgb(70, 56, 189, 248) : Color.FromArgb(35, 48, 74);
+        using var path = Program.RoundedRect(rect, 13);
+        var bg = _hovered && Enabled ? Color.FromArgb(26, 28, 36) : Color.FromArgb(18, 19, 24);
+        var borderCol = Checked ? Color.FromArgb(72, 56, 189, 248) : Color.FromArgb(39, 41, 53);
 
         using (var fill = new SolidBrush(bg))
         using (var pen = new Pen(borderCol, 1f))
@@ -577,17 +616,17 @@ internal sealed class ToggleOptionRow : Control
 
         using (var titleFont = new Font("Segoe UI Semibold", 9.3f, FontStyle.Bold))
         using (var subFont = new Font("Segoe UI", 8f))
-        using (var titleBrush = new SolidBrush(Color.White))
+        using (var titleBrush = new SolidBrush(Color.FromArgb(248, 250, 252)))
         using (var subBrush = new SolidBrush(Color.FromArgb(148, 163, 184)))
         {
-            g.DrawString(_title, titleFont, titleBrush, 16, 9);
-            g.DrawString(_subtitle, subFont, subBrush, 16, 30);
+            g.DrawString(_title, titleFont, titleBrush, 16, 10);
+            g.DrawString(_subtitle, subFont, subBrush, 16, 31);
         }
 
         // Pill toggle switch on right
         var pillRect = new Rectangle(Width - 58, (Height - 24) / 2, 42, 24);
         using var pillPath = Program.RoundedRect(pillRect, 12);
-        using (var pillBrush = new SolidBrush(Checked ? Color.FromArgb(14, 165, 233) : Color.FromArgb(51, 65, 85)))
+        using (var pillBrush = new SolidBrush(Checked ? Color.FromArgb(14, 165, 233) : Color.FromArgb(51, 55, 70)))
         {
             g.FillPath(pillBrush, pillPath);
         }
@@ -614,7 +653,7 @@ internal sealed class PrimaryActionButton : Control
             true);
         BackColor = Color.Transparent;
         Cursor = Cursors.Hand;
-        Font = new Font("Segoe UI Semibold", 10.5f, FontStyle.Bold);
+        Font = new Font("Segoe UI Semibold", 10.2f, FontStyle.Bold);
     }
 
     protected override void OnMouseEnter(EventArgs e) { _hovered = true; Invalidate(); base.OnMouseEnter(e); }
@@ -629,7 +668,7 @@ internal sealed class PrimaryActionButton : Control
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
         var rect = new Rectangle(0, 0, Width - 1, Height - 1);
-        using var path = Program.RoundedRect(rect, 13);
+        using var path = Program.RoundedRect(rect, 12);
 
         if (UseSuccess)
         {
@@ -639,7 +678,7 @@ internal sealed class PrimaryActionButton : Control
         else
         {
             var c1 = !Enabled ? Color.FromArgb(30, 58, 138) : _pressed ? Color.FromArgb(29, 78, 216) : _hovered ? Color.FromArgb(59, 130, 246) : Color.FromArgb(37, 99, 235);
-            var c2 = !Enabled ? Color.FromArgb(12, 74, 110) : _pressed ? Color.FromArgb(2, 132, 199) : _hovered ? Color.FromArgb(56, 189, 248) : Color.FromArgb(14, 165, 233);
+            var c2 = !Enabled ? Color.FromArgb(12, 74, 110) : _pressed ? Color.FromArgb(8, 145, 178) : _hovered ? Color.FromArgb(34, 211, 238) : Color.FromArgb(6, 182, 212);
             using var brush = new LinearGradientBrush(rect, c1, c2, 0f);
             g.FillPath(brush, path);
         }

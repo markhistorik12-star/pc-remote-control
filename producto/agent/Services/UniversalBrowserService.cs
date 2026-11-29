@@ -110,7 +110,19 @@ public class UniversalBrowserService
         return parsed.AbsoluteUri;
     }
 
-    public (bool Success, string Message) Navigate(string? browserId, string query)
+    public static string GetIncognitoFlag(string? processName)
+    {
+        var key = (processName ?? "").Trim().ToLowerInvariant();
+        return key switch
+        {
+            "msedge" or "edge" => "--inprivate",
+            "firefox" or "librewolf" or "waterfox" or "floorp" or "zen" => "-private-window",
+            "opera" or "opera_gx" or "launcher" => "--private",
+            _ => "--incognito" // Brave, Chrome, Vivaldi, Chromium, Arc, etc.
+        };
+    }
+
+    public (bool Success, string Message) Navigate(string? browserId, string query, bool incognito = false)
     {
         var trimmed = (query ?? "").Trim();
         if (string.IsNullOrEmpty(trimmed))
@@ -127,6 +139,8 @@ public class UniversalBrowserService
         var browserApp = !string.IsNullOrWhiteSpace(browserId)
             ? _appsService.FindAppById(browserId)
             : null;
+        var procName = InferBrowserProcessName(browserApp);
+        var incognitoFlag = incognito ? GetIncognitoFlag(procName) : null;
 
         try
         {
@@ -137,20 +151,52 @@ public class UniversalBrowserService
                     FileName = browserApp.ExePath,
                     UseShellExecute = false
                 };
+                if (incognitoFlag != null)
+                {
+                    psi.ArgumentList.Add(incognitoFlag);
+                }
                 psi.ArgumentList.Add(safeUrl);
                 Process.Start(psi);
-                return (true, $"Abriendo en {browserApp.Name}: {trimmed}");
+                return (true, incognito
+                    ? $"Abriendo en incógnito ({browserApp.Name}): {trimmed}"
+                    : $"Abriendo en {browserApp.Name}: {trimmed}");
             }
 
-            if (browserApp != null && InferBrowserProcessName(browserApp) is string procName)
+            if (browserApp != null && procName != null)
             {
+                var urlArg = $"\"{safeUrl.Replace("\"", "%22")}\"";
                 Process.Start(new ProcessStartInfo
                 {
                     FileName = $"{procName}.exe",
-                    Arguments = $"\"{safeUrl.Replace("\"", "%22")}\"",
+                    Arguments = incognitoFlag != null ? $"{incognitoFlag} {urlArg}" : urlArg,
                     UseShellExecute = true
                 });
-                return (true, $"Abriendo en {browserApp.Name}: {trimmed}");
+                return (true, incognito
+                    ? $"Abriendo en incógnito ({browserApp.Name}): {trimmed}"
+                    : $"Abriendo en {browserApp.Name}: {trimmed}");
+            }
+
+            if (incognito)
+            {
+                // Fallback when no specific browserId was provided: try default Chromium/Edge/Firefox executables
+                foreach (var fb in FallbackBrowsers)
+                {
+                    try
+                    {
+                        var flag = GetIncognitoFlag(fb);
+                        Process.Start(new ProcessStartInfo
+                        {
+                            FileName = $"{fb}.exe",
+                            Arguments = $"{flag} \"{safeUrl.Replace("\"", "%22")}\"",
+                            UseShellExecute = true
+                        });
+                        return (true, $"Abriendo en incógnito: {trimmed}");
+                    }
+                    catch
+                    {
+                        // Try next browser
+                    }
+                }
             }
 
             Process.Start(new ProcessStartInfo
@@ -166,8 +212,73 @@ public class UniversalBrowserService
         }
     }
 
+    public (bool Success, string Message) OpenIncognitoWindow(string? browserId)
+    {
+        var browserApp = !string.IsNullOrWhiteSpace(browserId)
+            ? _appsService.FindAppById(browserId)
+            : null;
+        var procName = InferBrowserProcessName(browserApp);
+        var flag = GetIncognitoFlag(procName);
+
+        try
+        {
+            if (browserApp != null && !string.IsNullOrWhiteSpace(browserApp.ExePath) && File.Exists(browserApp.ExePath))
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = browserApp.ExePath,
+                    UseShellExecute = false
+                };
+                psi.ArgumentList.Add(flag);
+                Process.Start(psi);
+                return (true, $"Ventana incógnito abierta en {browserApp.Name}");
+            }
+
+            if (browserApp != null && procName != null)
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = $"{procName}.exe",
+                    Arguments = flag,
+                    UseShellExecute = true
+                });
+                return (true, $"Ventana incógnito abierta en {browserApp.Name}");
+            }
+
+            foreach (var fb in FallbackBrowsers)
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = $"{fb}.exe",
+                        Arguments = GetIncognitoFlag(fb),
+                        UseShellExecute = true
+                    });
+                    return (true, "Ventana incógnito abierta");
+                }
+                catch
+                {
+                    // Try next browser
+                }
+            }
+
+            return (false, "No se encontró un navegador compatible para abrir en incógnito");
+        }
+        catch (Exception ex)
+        {
+            return (false, $"Error al abrir ventana incógnito: {ex.Message}");
+        }
+    }
+
     public (bool Success, string Message) SendAction(string? browserId, string action)
     {
+        var normalizedAction = action.Trim().ToLowerInvariant();
+        if (normalizedAction is "incognito" or "new-incognito")
+        {
+            return OpenIncognitoWindow(browserId);
+        }
+
         var browserApp = !string.IsNullOrWhiteSpace(browserId)
             ? _appsService.FindAppById(browserId)
             : null;
@@ -180,7 +291,7 @@ public class UniversalBrowserService
             return (false, $"{label} no está abierto");
         }
 
-        return action.Trim().ToLowerInvariant() switch
+        return normalizedAction switch
         {
             "reload" => Execute(VK_F5, "Página recargada"),
             "next-tab" => Execute([VK_CONTROL, VK_TAB], "Siguiente pestaña"),

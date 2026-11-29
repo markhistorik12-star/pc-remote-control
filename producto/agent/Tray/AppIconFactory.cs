@@ -23,9 +23,13 @@ public static class AppIconFactory
             int roundCorners = 2; // DWMWCP_ROUND
             _ = DwmSetWindowAttribute(handle, 33, ref roundCorners, sizeof(int)); // DWMWA_WINDOW_CORNER_PREFERENCE
 
-            // COLORREF = 0x00BBGGRR for RGB(10, 14, 23) => 0x00170E0A
-            int captionColor = 0x00170E0A;
+            // COLORREF = 0x00BBGGRR for RGB(9, 9, 11) => 0x000B0909
+            int captionColor = 0x000B0909;
             _ = DwmSetWindowAttribute(handle, 35, ref captionColor, sizeof(int)); // DWMWA_CAPTION_COLOR
+
+            // Subtle hairline border RGB(39, 41, 53) => 0x00352927
+            int borderColor = 0x00352927;
+            _ = DwmSetWindowAttribute(handle, 34, ref borderColor, sizeof(int)); // DWMWA_BORDER_COLOR
         }
         catch
         {

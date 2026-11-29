@@ -37,7 +37,7 @@ public static class ShortcutResolver
         void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
     }
 
-    public static (string TargetPath, string Arguments)? Resolve(string lnkPath)
+    public static (string TargetPath, string Arguments, string IconPath)? Resolve(string lnkPath)
     {
         IShellLinkW? link = null;
         try
@@ -51,10 +51,16 @@ public static class ShortcutResolver
             var argsSb = new StringBuilder(512);
             link.GetArguments(argsSb, argsSb.Capacity);
 
+            var iconSb = new StringBuilder(512);
+            link.GetIconLocation(iconSb, iconSb.Capacity, out _);
+
             var target = Environment.ExpandEnvironmentVariables(targetSb.ToString().Trim());
             if (string.IsNullOrWhiteSpace(target)) return null;
 
-            return (target, argsSb.ToString().Trim());
+            var iconRaw = Environment.ExpandEnvironmentVariables(iconSb.ToString().Trim().Trim('"'));
+            var iconPath = !string.IsNullOrWhiteSpace(iconRaw) && File.Exists(iconRaw) ? iconRaw : "";
+
+            return (target, argsSb.ToString().Trim(), iconPath);
         }
         catch
         {

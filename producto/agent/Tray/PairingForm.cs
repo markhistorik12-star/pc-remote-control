@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Text;
 using System.Windows.Forms;
 using PCRemote.Agent.Services;
 using QRCoder;
@@ -10,10 +12,20 @@ public class PairingForm : Form
 {
     private readonly AgentConfigService _config;
     private readonly Bitmap _brandBitmap;
-    private readonly PictureBox _qrBox;
     private readonly ModernButton _copyBtn;
+    private readonly ModernButton _regenBtn;
+    private readonly ModernButton _folderBtn;
+    private Bitmap? _qrBitmap;
     private string _currentIpPort = "";
     private string _currentToken = "";
+    private string _spacedToken = "";
+
+    private static readonly Color BgCanvas = Color.FromArgb(9, 9, 11);        // #09090B
+    private static readonly Color BgCard = Color.FromArgb(18, 19, 24);        // #121318
+    private static readonly Color BorderSubtle = Color.FromArgb(39, 41, 53);  // #272935
+    private static readonly Color TextPrimary = Color.FromArgb(248, 250, 252);
+    private static readonly Color TextMuted = Color.FromArgb(148, 163, 184);
+    private static readonly Color AccentSky = Color.FromArgb(56, 189, 248);
 
     public PairingForm(AgentConfigService config, Icon appIcon)
     {
@@ -27,40 +39,34 @@ public class PairingForm : Form
             ControlStyles.ResizeRedraw,
             true);
 
+        AutoScaleMode = AutoScaleMode.None;
         Text = "PC Remote Hub";
         Icon = appIcon;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         MinimizeBox = true;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(410, 540);
-        BackColor = Color.FromArgb(10, 14, 23);
-        ForeColor = Color.FromArgb(241, 245, 249);
+        ClientSize = new Size(640, 396);
+        BackColor = BgCanvas;
+        ForeColor = TextPrimary;
         Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
-
-        _qrBox = new PictureBox
-        {
-            Bounds = new Rectangle(109, 128, 192, 192),
-            SizeMode = PictureBoxSizeMode.Zoom,
-            BackColor = Color.White
-        };
 
         _copyBtn = new ModernButton
         {
-            Text = "Copiar conexión",
+            Text = "Copiar datos de conexión",
             IsPrimary = true,
-            Bounds = new Rectangle(28, 468, 172, 44)
+            Bounds = new Rectangle(292, 248, 320, 44)
         };
         _copyBtn.Click += (_, _) =>
         {
             Clipboard.SetText($"IP: {_currentIpPort} | Token: {_currentToken}");
-            _copyBtn.Text = "✓ ¡Copiado!";
+            _copyBtn.Text = "✓  ¡Copiado al portapapeles!";
             _copyBtn.UseSuccessTone = true;
             _copyBtn.Invalidate();
-            var t = new System.Windows.Forms.Timer { Interval = 1600 };
+            var t = new System.Windows.Forms.Timer { Interval = 1800 };
             t.Tick += (_, _) =>
             {
-                _copyBtn.Text = "Copiar conexión";
+                _copyBtn.Text = "Copiar datos de conexión";
                 _copyBtn.UseSuccessTone = false;
                 _copyBtn.Invalidate();
                 t.Stop();
@@ -69,13 +75,13 @@ public class PairingForm : Form
             t.Start();
         };
 
-        var regenBtn = new ModernButton
+        _regenBtn = new ModernButton
         {
             Text = "Nuevo Token",
             IsPrimary = false,
-            Bounds = new Rectangle(210, 468, 172, 44)
+            Bounds = new Rectangle(292, 302, 154, 40)
         };
-        regenBtn.Click += (_, _) =>
+        _regenBtn.Click += (_, _) =>
         {
             var confirm = MessageBox.Show(
                 "¿Generar un nuevo código Token? Tendrás que volver a vincular tu teléfono.",
@@ -89,7 +95,32 @@ public class PairingForm : Form
             }
         };
 
-        Controls.AddRange([_qrBox, _copyBtn, regenBtn]);
+        _folderBtn = new ModernButton
+        {
+            Text = "Carpeta Recibidos",
+            IsPrimary = false,
+            Bounds = new Rectangle(458, 302, 154, 40)
+        };
+        _folderBtn.Click += (_, _) =>
+        {
+            try
+            {
+                var receivedDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                    "Downloads",
+                    "PC Remote Hub");
+                Directory.CreateDirectory(receivedDir);
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    Arguments = $"\"{receivedDir}\"",
+                    UseShellExecute = true
+                });
+            }
+            catch { }
+        };
+
+        Controls.AddRange([_copyBtn, _regenBtn, _folderBtn]);
         RefreshDisplay();
     }
 
@@ -108,14 +139,16 @@ public class PairingForm : Form
 
         _currentIpPort = $"{ip}:{port}";
         _currentToken = token;
+        _spacedToken = string.Join(" ", token.ToCharArray());
 
         var payload = $"pcremote://pair?ip={ip}&port={port}&token={token}&name={host}";
         using var qrGen = new QRCodeGenerator();
         using var qrData = qrGen.CreateQrCode(payload, QRCodeGenerator.ECCLevel.M);
         using var qrCode = new QRCode(qrData);
-        var oldImage = _qrBox.Image;
-        _qrBox.Image = qrCode.GetGraphic(8, Color.FromArgb(15, 23, 42), Color.White, false);
-        oldImage?.Dispose();
+
+        var oldQr = _qrBitmap;
+        _qrBitmap = qrCode.GetGraphic(10, Color.FromArgb(9, 9, 11), Color.White, false);
+        oldQr?.Dispose();
 
         Invalidate();
     }
@@ -125,97 +158,166 @@ public class PairingForm : Form
         base.OnPaint(e);
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
-        // Top subtle ambient glow
-        using (var headerGlow = new LinearGradientBrush(
-            new Rectangle(0, 0, Width, 150),
-            Color.FromArgb(45, 14, 165, 233),
-            Color.FromArgb(0, 10, 14, 23),
-            90f))
+        // Subtle ambient top-left glow
+        using (var glowPath = new GraphicsPath())
         {
-            g.FillRectangle(headerGlow, 0, 0, Width, 150);
+            glowPath.AddEllipse(-80, -120, 420, 260);
+            using var pgb = new PathGradientBrush(glowPath)
+            {
+                CenterColor = Color.FromArgb(34, 59, 130, 246),
+                SurroundColors = [Color.FromArgb(0, 9, 9, 11)]
+            };
+            g.FillPath(pgb, glowPath);
         }
 
-        // Brand icon + Title + Online Pill
-        g.DrawImage(_brandBitmap, new Rectangle(28, 20, 44, 44));
-
-        using (var titleFont = new Font("Segoe UI Semibold", 15f, FontStyle.Bold))
-        using (var whiteBrush = new SolidBrush(Color.White))
+        // Header divider
+        using (var sepPen = new Pen(Color.FromArgb(26, 28, 36), 1f))
         {
-            g.DrawString("PC Remote Hub", titleFont, whiteBrush, 82, 18);
+            g.DrawLine(sepPen, 28, 76, ClientSize.Width - 28, 76);
         }
 
-        // Status pill
-        var statusText = $"● En línea  •  {Environment.MachineName}";
+        // Brand Icon + Title + Version pill
+        g.DrawImage(_brandBitmap, new Rectangle(28, 20, 38, 38));
+
+        using (var titleFont = new Font("Segoe UI Semibold", 14f, FontStyle.Bold))
+        using (var whiteBrush = new SolidBrush(TextPrimary))
+        {
+            var titleText = "PC Remote Hub";
+            g.DrawString(titleText, titleFont, whiteBrush, 76, 17);
+            var titleSize = g.MeasureString(titleText, titleFont);
+
+            // Dynamic version badge next to title
+            var verRect = new Rectangle(76 + (int)titleSize.Width + 6, 21, 44, 20);
+            using var verPath = AppIconFactory.RoundedRect(verRect, 10);
+            using var verFill = new SolidBrush(Color.FromArgb(28, 56, 189, 248));
+            using var verBorder = new Pen(Color.FromArgb(72, 56, 189, 248), 1f);
+            using var verFont = new Font("Segoe UI Semibold", 7.8f, FontStyle.Bold);
+            using var verBrush = new SolidBrush(Color.FromArgb(125, 211, 252));
+            g.FillPath(verFill, verPath);
+            g.DrawPath(verBorder, verPath);
+            var sfCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            g.DrawString("v1.6", verFont, verBrush, verRect, sfCenter);
+        }
+
+        using (var subFont = new Font("Segoe UI", 8.5f))
+        using (var subBrush = new SolidBrush(TextMuted))
+        {
+            g.DrawString("Agente de escritorio • Red local segura", subFont, subBrush, 77, 44);
+        }
+
+        // Right-aligned live status pill
+        var statusText = $"●  En línea  ·  {Environment.MachineName}";
         using (var pillFont = new Font("Segoe UI Semibold", 8.2f, FontStyle.Bold))
         {
-            var sz = g.MeasureString(statusText, pillFont);
-            var pillRect = new Rectangle(84, 46, (int)sz.Width + 16, 22);
-            using var pillPath = AppIconFactory.RoundedRect(pillRect, 11);
-            using var pillFill = new SolidBrush(Color.FromArgb(30, 52, 211, 153));
-            using var pillBorder = new Pen(Color.FromArgb(75, 52, 211, 153), 1f);
+            var maxPillW = 240;
+            var measured = g.MeasureString(statusText, pillFont);
+            int pillW = Math.Min(maxPillW, (int)measured.Width + 20);
+            var pillRect = new Rectangle(ClientSize.Width - 28 - pillW, 27, pillW, 26);
+
+            using var pillPath = AppIconFactory.RoundedRect(pillRect, 13);
+            using var pillFill = new SolidBrush(Color.FromArgb(24, 16, 185, 129));
+            using var pillBorder = new Pen(Color.FromArgb(75, 16, 185, 129), 1f);
             using var pillTextBrush = new SolidBrush(Color.FromArgb(110, 231, 183));
             g.FillPath(pillFill, pillPath);
             g.DrawPath(pillBorder, pillPath);
-            g.DrawString(statusText, pillFont, pillTextBrush, pillRect.X + 8, pillRect.Y + 3);
+
+            var sfPill = new StringFormat
+            {
+                Alignment = StringAlignment.Center,
+                LineAlignment = StringAlignment.Center,
+                Trimming = StringTrimming.EllipsisCharacter,
+                FormatFlags = StringFormatFlags.NoWrap
+            };
+            g.DrawString(statusText, pillFont, pillTextBrush, new RectangleF(pillRect.X + 8, pillRect.Y, pillRect.Width - 16, pillRect.Height), sfPill);
         }
 
-        // Outer glowing frame + White Rounded QR Card
-        var qrOuter = new Rectangle(91, 110, 228, 228);
-        using (var glowPath = AppIconFactory.RoundedRect(new Rectangle(87, 106, 236, 236), 24))
-        using (var glowPen = new Pen(Color.FromArgb(55, 56, 189, 248), 2f))
+        // Left Column: QR Hero Card
+        var qrPanel = new Rectangle(28, 94, 244, 274);
+        using (var panelPath = AppIconFactory.RoundedRect(qrPanel, 18))
+        using (var panelFill = new SolidBrush(BgCard))
+        using (var panelBorder = new Pen(BorderSubtle, 1f))
         {
-            g.DrawPath(glowPen, glowPath);
+            g.FillPath(panelFill, panelPath);
+            g.DrawPath(panelBorder, panelPath);
         }
-        using (var qrCardPath = AppIconFactory.RoundedRect(qrOuter, 20))
+
+        // Rounded white QR tile inside the hero card
+        var qrWhiteRect = new Rectangle(qrPanel.X + 20, qrPanel.Y + 18, 204, 204);
+        using (var qrTilePath = AppIconFactory.RoundedRect(qrWhiteRect, 16))
         using (var whiteBrush = new SolidBrush(Color.White))
         {
-            g.FillPath(whiteBrush, qrCardPath);
+            g.FillPath(whiteBrush, qrTilePath);
         }
 
-        using (var subHintFont = new Font("Segoe UI", 8.8f))
-        using (var mutedBrush = new SolidBrush(Color.FromArgb(148, 163, 184)))
+        if (_qrBitmap != null)
         {
-            var sf = new StringFormat { Alignment = StringAlignment.Center };
+            var prevInterp = g.InterpolationMode;
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            g.DrawImage(_qrBitmap, new Rectangle(qrWhiteRect.X + 12, qrWhiteRect.Y + 12, 180, 180));
+            g.InterpolationMode = prevInterp;
+        }
+
+        using (var hintFont = new Font("Segoe UI", 8.3f))
+        using (var hintBrush = new SolidBrush(TextMuted))
+        {
+            var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
             g.DrawString(
-                "Escanea el código QR desde la app móvil o vincula por Wi-Fi",
-                subHintFont,
-                mutedBrush,
-                new RectangleF(20, 350, 370, 20),
+                "Escanea desde la app Android",
+                hintFont,
+                hintBrush,
+                new RectangleF(qrPanel.X + 10, qrWhiteRect.Bottom + 8, qrPanel.Width - 20, 34),
                 sf);
         }
 
-        // Two modern side-by-side metric cards (IP/Port & Token)
-        var ipCard = new Rectangle(28, 380, 198, 72);
-        var tokenCard = new Rectangle(236, 380, 146, 72);
+        // Right Column: Stacked Connection Info Cards
+        DrawInfoCard(g, new Rectangle(292, 94, 320, 68), "DIRECCIÓN IP / PUERTO (WIFI)", _currentIpPort, TextPrimary, 12.5f);
+        DrawInfoCard(g, new Rectangle(292, 170, 320, 68), "TOKEN DE VINCULACIÓN", _spacedToken, AccentSky, 15f);
 
-        DrawMetricCard(g, ipCard, "DIRECCIÓN IP / PUERTO", _currentIpPort, Color.White, 11.2f);
-        DrawMetricCard(g, tokenCard, "TOKEN DE ACCESO", _currentToken, Color.FromArgb(56, 189, 248), 14.5f);
+        // Subtle footer hint under buttons
+        using (var footFont = new Font("Segoe UI", 8f))
+        using (var footBrush = new SolidBrush(Color.FromArgb(100, 116, 139)))
+        {
+            var sf = new StringFormat { Alignment = StringAlignment.Center };
+            g.DrawString(
+                "Se mantiene activo junto al reloj · Sin consumo en reposo",
+                footFont,
+                footBrush,
+                new RectangleF(292, 354, 320, 18),
+                sf);
+        }
     }
 
-    private static void DrawMetricCard(Graphics g, Rectangle rect, string label, string value, Color valueColor, float fontSize)
+    private static void DrawInfoCard(Graphics g, Rectangle rect, string label, string value, Color valueColor, float fontSize)
     {
         using var path = AppIconFactory.RoundedRect(rect, 14);
-        using var fill = new SolidBrush(Color.FromArgb(19, 27, 46));
-        using var border = new Pen(Color.FromArgb(38, 52, 79), 1f);
+        using var fill = new SolidBrush(BgCard);
+        using var border = new Pen(BorderSubtle, 1f);
         g.FillPath(fill, path);
         g.DrawPath(border, path);
 
-        using var labelFont = new Font("Segoe UI Semibold", 7.3f, FontStyle.Bold);
-        using var labelBrush = new SolidBrush(Color.FromArgb(100, 116, 139));
-        g.DrawString(label, labelFont, labelBrush, rect.X + 14, rect.Y + 11);
+        using var labelFont = new Font("Segoe UI Semibold", 7.4f, FontStyle.Bold);
+        using var labelBrush = new SolidBrush(Color.FromArgb(113, 128, 150));
+        g.DrawString(label, labelFont, labelBrush, rect.X + 16, rect.Y + 11);
 
         using var valFont = new Font("Consolas", fontSize, FontStyle.Bold);
         using var valBrush = new SolidBrush(valueColor);
-        g.DrawString(value, valFont, valBrush, rect.X + 13, rect.Y + 32);
+        var sf = new StringFormat
+        {
+            Trimming = StringTrimming.EllipsisCharacter,
+            FormatFlags = StringFormatFlags.NoWrap
+        };
+        g.DrawString(value, valFont, valBrush, new RectangleF(rect.X + 15, rect.Y + 31, rect.Width - 30, 28), sf);
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
-            _qrBox.Image?.Dispose();
+            _qrBitmap?.Dispose();
             _brandBitmap.Dispose();
         }
         base.Dispose(disposing);
@@ -239,7 +341,7 @@ internal sealed class ModernButton : Control
             true);
         BackColor = Color.Transparent;
         Cursor = Cursors.Hand;
-        Font = new Font("Segoe UI Semibold", 9.8f, FontStyle.Bold);
+        Font = new Font("Segoe UI Semibold", 9.4f, FontStyle.Bold);
     }
 
     protected override void OnMouseEnter(EventArgs e) { _hovered = true; Invalidate(); base.OnMouseEnter(e); }
@@ -251,10 +353,10 @@ internal sealed class ModernButton : Control
     {
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
         var rect = new Rectangle(0, 0, Width - 1, Height - 1);
-        using var path = AppIconFactory.RoundedRect(rect, 12);
+        using var path = AppIconFactory.RoundedRect(rect, 11);
 
         if (UseSuccessTone)
         {
@@ -264,15 +366,16 @@ internal sealed class ModernButton : Control
         else if (IsPrimary)
         {
             var c1 = _pressed ? Color.FromArgb(29, 78, 216) : _hovered ? Color.FromArgb(59, 130, 246) : Color.FromArgb(37, 99, 235);
-            var c2 = _pressed ? Color.FromArgb(2, 132, 199) : _hovered ? Color.FromArgb(56, 189, 248) : Color.FromArgb(14, 165, 233);
+            var c2 = _pressed ? Color.FromArgb(8, 145, 178) : _hovered ? Color.FromArgb(34, 211, 238) : Color.FromArgb(6, 182, 212);
             using var brush = new LinearGradientBrush(rect, c1, c2, 0f);
             g.FillPath(brush, path);
         }
         else
         {
-            var bg = _pressed ? Color.FromArgb(15, 23, 42) : _hovered ? Color.FromArgb(30, 41, 59) : Color.FromArgb(19, 27, 46);
+            var bg = _pressed ? Color.FromArgb(15, 16, 21) : _hovered ? Color.FromArgb(30, 33, 44) : Color.FromArgb(18, 19, 24);
+            var bd = _hovered ? Color.FromArgb(71, 85, 105) : Color.FromArgb(39, 41, 53);
             using var brush = new SolidBrush(bg);
-            using var pen = new Pen(Color.FromArgb(51, 65, 85), 1f);
+            using var pen = new Pen(bd, 1f);
             g.FillPath(brush, path);
             g.DrawPath(pen, path);
         }

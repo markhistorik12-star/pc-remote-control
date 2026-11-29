@@ -10,6 +10,7 @@ import PairingModal, { type PairingSubmitPayload } from './components/PairingMod
 import ProfilesModal from './components/ProfilesModal';
 import ThemeModal from './components/ThemeModal';
 import DesktopViewerModal from './components/DesktopViewerModal';
+import FileTransferModal from './components/FileTransferModal';
 import ProfileAvatar, { ProfileIconGlyph } from './components/ProfileAvatar';
 import { useSettings, type DeviceProfile } from './hooks/useSettings';
 import { useTheme } from './hooks/useTheme';
@@ -22,6 +23,7 @@ import {
   lock,
   suspend,
   getSelectedApps,
+  getRunningApps,
   openApp,
   closeApp,
   browserNavigate,
@@ -45,6 +47,10 @@ import {
   EditIcon,
   MonitorIcon,
 } from './components/ui/Icons';
+
+function stripRunningFlags(items: AppItem[]): AppItem[] {
+  return items.map((item) => ({ ...item, isRunning: false }));
+}
 
 export default function App() {
   const {
@@ -71,6 +77,7 @@ export default function App() {
 
   const [showCatalog, setShowCatalog] = useState(false);
   const [showDesktopViewer, setShowDesktopViewer] = useState(false);
+  const [showFileTransfer, setShowFileTransfer] = useState(false);
   const [activeBrowser, setActiveBrowser] = useState<AppItem | null>(null);
   const [activeNotepad, setActiveNotepad] = useState<AppItem | null>(null);
   const [activeSteamApp, setActiveSteamApp] = useState<AppItem | null>(null);
@@ -80,8 +87,12 @@ export default function App() {
   const [connectionStatus, setConnectionStatus] = useState<
     'idle' | 'checking' | 'connected' | 'disconnected'
   >('idle');
+  const [profileStatuses, setProfileStatuses] = useState<
+    Record<string, 'online' | 'offline' | 'checking'>
+  >({});
 
   const syncSeqRef = useRef(0);
+  const multiSyncSeqRef = useRef(0);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const showToast = useCallback((message: string, type: 'success' | 'error') => {
@@ -161,11 +172,14 @@ export default function App() {
 
       if (!health.success) {
         setConnectionStatus('disconnected');
+        setProfileStatuses((prev) => ({ ...prev, [profile.id]: 'offline' }));
+        setApps((prev) => stripRunningFlags(prev));
         setLoadingApps(false);
         return;
       }
 
       setConnectionStatus('connected');
+      setProfileStatuses((prev) => ({ ...prev, [profile.id]: 'online' }));
 
       const selected = await getSelectedApps(targetIp, targetPort, profile.token);
       if (seq !== syncSeqRef.current) return;
@@ -174,7 +188,7 @@ export default function App() {
         setApps(selected.apps);
         updateProfileMeta(profile.id, {
           hostname: health.hostname || profile.hostname,
-          cachedApps: selected.apps,
+          cachedApps: stripRunningFlags(selected.apps),
           lastConnectedAt: Date.now(),
         });
       } else if (health.hostname && health.hostname !== profile.hostname) {
@@ -189,9 +203,107 @@ export default function App() {
     [updateProfileMeta, upsertProfile, showToast]
   );
 
+  // Simultaneously sync health status of all saved PCs in parallel
+  const syncAllProfiles = useCallback(async () => {
+    const configured = profiles.filter((p) => p.ip && p.token);
+    if (configured.length === 0) return;
+    const seq = ++multiSyncSeqRef.current;
+
+    setProfileStatuses((prev) => {
+      const next = { ...prev };
+      for (const p of configured) {
+        if (!next[p.id]) next[p.id] = 'checking';
+      }
+      return next;
+    });
+
+    const results = await Promise.allSettled(
+      configured.map(async (p) => {
+        const res = await checkHealth(p.ip, p.port, p.token);
+        return { id: p.id, online: res.success };
+      })
+    );
+
+    if (seq !== multiSyncSeqRef.current) return;
+
+    setProfileStatuses((prev) => {
+      const next = { ...prev };
+      for (const item of results) {
+        if (item.status === 'fulfilled') {
+          next[item.value.id] = item.value.online ? 'online' : 'offline';
+        }
+      }
+      return next;
+    });
+  }, [profiles]);
+
+  useEffect(() => {
+    if (profiles.length < 2) return;
+    void syncAllProfiles();
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncAllProfiles();
+      }
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [profiles.length, syncAllProfiles]);
+
+  // Live running-apps sync for active PC (preserves list order)
+  const syncRunningApps = useCallback(async () => {
+    if (!activeProfile?.ip || !activeProfile?.token || connectionStatus !== 'connected') {
+      return;
+    }
+    const targetId = activeProfile.id;
+    const res = await getRunningApps(activeProfile.ip, activeProfile.port, activeProfile.token);
+    if (!res.success || targetId !== activeProfileId) return;
+
+    const runningSet = new Set(res.runningIds);
+    setApps((prev) => {
+      let changed = false;
+      const next = prev.map((app) => {
+        const isRun = runningSet.has(app.id);
+        if (Boolean(app.isRunning) !== isRun) {
+          changed = true;
+          return { ...app, isRunning: isRun };
+        }
+        return app;
+      });
+      return changed ? next : prev;
+    });
+  }, [activeProfile?.id, activeProfile?.ip, activeProfile?.port, activeProfile?.token, activeProfileId, connectionStatus]);
+
+  const scheduleQuickRunningSync = useCallback(() => {
+    setTimeout(() => void syncRunningApps(), 900);
+    setTimeout(() => void syncRunningApps(), 2400);
+  }, [syncRunningApps]);
+
+  useEffect(() => {
+    if (!activeProfile?.ip || !activeProfile?.token || connectionStatus !== 'connected') {
+      return;
+    }
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncRunningApps();
+      }
+    }, 4000);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void syncRunningApps();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [activeProfile?.ip, activeProfile?.token, connectionStatus, syncRunningApps]);
+
   // Switch active profile cleanly without bleeding apps/modals from another PC
   useEffect(() => {
     setShowDesktopViewer(false);
+    setShowFileTransfer(false);
     setActiveBrowser(null);
     setActiveNotepad(null);
     setActiveSteamApp(null);
@@ -256,7 +368,7 @@ export default function App() {
     const selected = await getSelectedApps(saved.ip, saved.port, saved.token);
     if (selected.success) {
       setApps(selected.apps);
-      updateProfileMeta(saved.id, { cachedApps: selected.apps });
+      updateProfileMeta(saved.id, { cachedApps: stripRunningFlags(selected.apps) });
     }
     return true;
   };
@@ -316,10 +428,13 @@ export default function App() {
     const res = await openApp(activeProfile.ip, activeProfile.port, activeProfile.token, app.id);
     showToast(res.message, res.success ? 'success' : 'error');
 
-    if (res.success && app.kind === 'browser') {
-      setActiveBrowser(app);
-    } else if (res.success && isNotepadApp(app)) {
-      setActiveNotepad(app);
+    if (res.success) {
+      scheduleQuickRunningSync();
+      if (app.kind === 'browser') {
+        setActiveBrowser(app);
+      } else if (isNotepadApp(app)) {
+        setActiveNotepad(app);
+      }
     }
   };
 
@@ -330,11 +445,15 @@ export default function App() {
     }
     const res = await closeApp(activeProfile.ip, activeProfile.port, activeProfile.token, app.id);
     showToast(res.message, res.success ? 'success' : 'error');
-    if (res.success && activeBrowser?.id === app.id) {
-      setActiveBrowser(null);
-    }
-    if (res.success && activeNotepad?.id === app.id) {
-      setActiveNotepad(null);
+    if (res.success) {
+      setApps((prev) => prev.map((a) => (a.id === app.id ? { ...a, isRunning: false } : a)));
+      scheduleQuickRunningSync();
+      if (activeBrowser?.id === app.id) {
+        setActiveBrowser(null);
+      }
+      if (activeNotepad?.id === app.id) {
+        setActiveNotepad(null);
+      }
     }
   };
 
@@ -347,6 +466,7 @@ export default function App() {
     if (!activeProfile) return false;
     const res = await notepadSave(activeProfile.ip, activeProfile.port, activeProfile.token, payload);
     showToast(res.message, res.success ? 'success' : 'error');
+    if (res.success) scheduleQuickRunningSync();
     return res.success;
   };
 
@@ -354,6 +474,7 @@ export default function App() {
     if (!activeProfile) return false;
     const res = await notepadPreview(activeProfile.ip, activeProfile.port, activeProfile.token, content);
     showToast(res.message, res.success ? 'success' : 'error');
+    if (res.success) scheduleQuickRunningSync();
     return res.success;
   };
 
@@ -361,17 +482,19 @@ export default function App() {
     if (!activeProfile) return false;
     const res = await notepadDiscard(activeProfile.ip, activeProfile.port, activeProfile.token);
     showToast(res.message, res.success ? 'success' : 'error');
+    if (res.success) scheduleQuickRunningSync();
     return res.success;
   };
 
-  const handleBrowserNavigate = async (query: string, browserId?: string) => {
+  const handleBrowserNavigate = async (query: string, browserId?: string, incognito = false) => {
     if (!activeProfile) return;
     const res = await browserNavigate(
       activeProfile.ip,
       activeProfile.port,
       activeProfile.token,
       browserId,
-      query
+      query,
+      incognito
     );
     showToast(res.message, res.success ? 'success' : 'error');
   };
@@ -397,6 +520,7 @@ export default function App() {
       account.accountName
     );
     showToast(res.message, res.success ? 'success' : 'error');
+    if (res.success) scheduleQuickRunningSync();
   };
 
   const handleOpenSteamDefault = async () => {
@@ -408,6 +532,7 @@ export default function App() {
       activeSteamApp.id
     );
     showToast(res.message, res.success ? 'success' : 'error');
+    if (res.success) scheduleQuickRunningSync();
   };
 
   const isConfigured = Boolean(activeProfile?.ip && activeProfile?.token);
@@ -432,6 +557,13 @@ export default function App() {
           >
             {profiles.map((profile) => {
               const selected = profile.id === activeProfile?.id;
+              const liveState = selected
+                ? connectionStatus === 'connected'
+                  ? 'online'
+                  : connectionStatus === 'checking'
+                  ? 'checking'
+                  : 'offline'
+                : profileStatuses[profile.id] || 'offline';
               return (
                 <button
                   key={profile.id}
@@ -450,17 +582,24 @@ export default function App() {
                     className={`w-3.5 h-3.5 ${selected ? 'text-primary' : 'text-muted-foreground'}`}
                   />
                   <span className="max-w-[130px] truncate">{profile.name}</span>
-                  {selected && (
-                    <span
-                      className={`w-2 h-2 rounded-full ${
-                        connectionStatus === 'connected'
-                          ? 'bg-green-500'
-                          : connectionStatus === 'checking'
-                          ? 'bg-yellow-500 animate-pulse'
-                          : 'bg-red-500'
-                      }`}
-                    />
-                  )}
+                  <span
+                    title={
+                      liveState === 'online'
+                        ? 'En línea'
+                        : liveState === 'checking'
+                        ? 'Verificando...'
+                        : 'Desconectado'
+                    }
+                    className={`w-2 h-2 rounded-full flex-shrink-0 ${
+                      liveState === 'online'
+                        ? 'bg-green-500'
+                        : liveState === 'checking'
+                        ? 'bg-yellow-500 animate-pulse'
+                        : selected
+                        ? 'bg-red-500'
+                        : 'bg-muted-foreground/40'
+                    }`}
+                  />
                 </button>
               );
             })}
@@ -515,7 +654,12 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={() => refreshAppsAndHealth(activeProfile)}
+                onClick={() => {
+                  void refreshAppsAndHealth(activeProfile);
+                  if (profiles.length > 1) {
+                    void syncAllProfiles();
+                  }
+                }}
                 className="px-2.5 h-8 rounded-lg text-xs font-semibold bg-primary/15 text-primary border border-primary/30 active:bg-primary/25"
               >
                 {connectionStatus === 'connected'
@@ -547,41 +691,82 @@ export default function App() {
         <main className="space-y-5">
           <PowerButtons onAction={handlePowerAction} disabled={!isConfigured} />
 
-          {/* Live Interactive Desktop Card */}
-          <button
-            type="button"
-            onClick={() => {
-              if (!activeProfile) {
-                openAddDeviceModal();
-                return;
-              }
-              setShowDesktopViewer(true);
-            }}
-            disabled={!isConfigured}
-            className="w-full p-3.5 rounded-2xl bg-card border border-border flex items-center justify-between gap-3 text-left active:bg-muted transition-colors disabled:opacity-35 disabled:cursor-not-allowed"
-          >
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="w-11 h-11 rounded-xl bg-primary/15 border border-primary/30 text-primary flex items-center justify-center flex-shrink-0">
-                <MonitorIcon className="w-5 h-5" />
+          {/* Compact 2-Column Quick Tools: Live Desktop & File Transfer */}
+          <div className="grid grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                if (!activeProfile) {
+                  openAddDeviceModal();
+                  return;
+                }
+                setShowDesktopViewer(true);
+              }}
+              disabled={!isConfigured}
+              className="p-3.5 rounded-2xl bg-card border border-border flex flex-col gap-2.5 text-left active:bg-muted transition-colors disabled:opacity-35 disabled:cursor-not-allowed"
+            >
+              <div className="flex items-center justify-between w-full">
+                <div className="w-10 h-10 rounded-xl bg-primary/15 border border-primary/30 text-primary flex items-center justify-center flex-shrink-0">
+                  <MonitorIcon className="w-5 h-5" />
+                </div>
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-primary/15 text-primary border border-primary/25">
+                  En vivo
+                </span>
               </div>
               <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className="text-sm font-bold text-foreground truncate">
-                    Escritorio en Vivo
-                  </span>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-primary/15 text-primary border border-primary/30">
-                    Interactivo
-                  </span>
-                </div>
-                <p className="text-xs text-muted-foreground truncate mt-0.5">
-                  Ver tu pantalla en tiempo real, mover ratón, hacer zoom y escribir
+                <span className="text-sm font-bold text-foreground block truncate">
+                  Escritorio
+                </span>
+                <p className="text-[11px] text-muted-foreground truncate mt-0.5">
+                  Pantalla, ratón y zoom
                 </p>
               </div>
-            </div>
-            <span className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-primary text-primary-foreground flex-shrink-0">
-              Abrir
-            </span>
-          </button>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (!activeProfile) {
+                  openAddDeviceModal();
+                  return;
+                }
+                setShowFileTransfer(true);
+              }}
+              disabled={!isConfigured}
+              className="p-3.5 rounded-2xl bg-card border border-border flex flex-col gap-2.5 text-left active:bg-muted transition-colors disabled:opacity-35 disabled:cursor-not-allowed"
+            >
+              <div className="flex items-center justify-between w-full">
+                <div className="w-10 h-10 rounded-xl bg-accent/15 border border-accent/30 text-accent flex items-center justify-center flex-shrink-0">
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth={2}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="w-5 h-5"
+                    aria-hidden="true"
+                  >
+                    <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z" />
+                    <path d="M12 10v6" />
+                    <path d="m9 13 3-3 3 3" />
+                  </svg>
+                </div>
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-accent/15 text-accent border border-accent/25">
+                  PC ↔ Móvil
+                </span>
+              </div>
+              <div className="min-w-0">
+                <span className="text-sm font-bold text-foreground block truncate">
+                  Archivos
+                </span>
+                <p className="text-[11px] text-muted-foreground truncate mt-0.5">
+                  Enviar y descargar
+                </p>
+              </div>
+            </button>
+          </div>
 
           <AppList
             apps={apps}
@@ -605,6 +790,20 @@ export default function App() {
           port={activeProfile?.port || 5050}
           token={activeProfile?.token || ''}
           pcName={activeProfile?.name}
+        />
+
+        <FileTransferModal
+          isOpen={showFileTransfer}
+          onClose={() => setShowFileTransfer(false)}
+          ip={activeProfile?.ip || ''}
+          port={activeProfile?.port || 5050}
+          token={activeProfile?.token || ''}
+          pcName={activeProfile?.name}
+          profiles={profiles}
+          activeProfileId={activeProfileId}
+          profileStatuses={profileStatuses}
+          onSyncProfiles={syncAllProfiles}
+          onNotify={showToast}
         />
 
         <ThemeModal
@@ -646,7 +845,7 @@ export default function App() {
           onSaved={(updated) => {
             setApps(updated);
             if (activeProfile) {
-              updateProfileMeta(activeProfile.id, { cachedApps: updated });
+              updateProfileMeta(activeProfile.id, { cachedApps: stripRunningFlags(updated) });
             }
             showToast('Tus aplicaciones fueron actualizadas', 'success');
           }}

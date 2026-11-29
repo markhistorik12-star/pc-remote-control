@@ -128,6 +128,27 @@ public class AgentConfigService
         lock (_lock) return (_data.CustomApps ?? []).ToList();
     }
 
+    public IReadOnlyList<string> GetCustomScanFolders()
+    {
+        lock (_lock) return (_data.CustomScanFolders ?? []).ToList();
+    }
+
+    public void AddCustomScanFolder(string folderPath)
+    {
+        if (string.IsNullOrWhiteSpace(folderPath)) return;
+        var clean = folderPath.Trim().Trim('"');
+        lock (_lock)
+        {
+            _data.CustomScanFolders ??= [];
+            if (!_data.CustomScanFolders.Any(f => f.Equals(clean, StringComparison.OrdinalIgnoreCase)))
+            {
+                _data.CustomScanFolders.Add(clean);
+                SaveInternal(_data);
+            }
+        }
+        ConfigChanged?.Invoke();
+    }
+
     public void AddCustomApp(SavedAppEntry app)
     {
         lock (_lock)

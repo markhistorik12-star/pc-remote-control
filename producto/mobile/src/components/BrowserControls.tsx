@@ -10,7 +10,7 @@ interface BrowserControlsProps {
   port: number;
   token: string;
   onClose: () => void;
-  onNavigate: (query: string, browserId?: string) => void;
+  onNavigate: (query: string, browserId?: string, incognito?: boolean) => void;
   onAction: (action: BrowserAction, browserId?: string) => void;
   disabled?: boolean;
 }
@@ -34,6 +34,7 @@ export default function BrowserControls({
   disabled,
 }: BrowserControlsProps) {
   const [query, setQuery] = useState('');
+  const [incognito, setIncognito] = useState(false);
 
   if (!isOpen) return null;
 
@@ -45,7 +46,7 @@ export default function BrowserControls({
     e.preventDefault();
     const trimmed = query.trim();
     if (!trimmed) return;
-    onNavigate(trimmed, browserId);
+    onNavigate(trimmed, browserId, incognito);
     setQuery('');
   };
 
@@ -89,7 +90,7 @@ export default function BrowserControls({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Buscar o abrir URL (ej: youtube.com)"
+            placeholder={incognito ? 'Buscar o abrir URL en incógnito...' : 'Buscar o abrir URL (ej: youtube.com)'}
             disabled={disabled}
             autoComplete="off"
             autoCapitalize="none"
@@ -99,18 +100,49 @@ export default function BrowserControls({
           <button
             type="submit"
             disabled={disabled || !query.trim()}
-            className="px-4 h-11 rounded-xl text-sm font-semibold bg-primary text-primary-foreground active:brightness-90 disabled:opacity-30"
+            className={`px-4 h-11 rounded-xl text-sm font-semibold active:brightness-90 disabled:opacity-30 transition-colors ${
+              incognito
+                ? 'bg-purple-600 text-white'
+                : 'bg-primary text-primary-foreground'
+            }`}
           >
-            Ir
+            {incognito ? '🕵️ Ir' : 'Ir'}
           </button>
         </form>
+
+        {/* Incognito controls row */}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={incognito}
+            onClick={() => setIncognito((prev) => !prev)}
+            disabled={disabled}
+            className={`flex-1 h-9 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-30 ${
+              incognito
+                ? 'bg-purple-500/20 border-purple-500/60 text-purple-300'
+                : 'bg-background/40 border-border text-muted-foreground active:bg-muted'
+            }`}
+          >
+            <span aria-hidden="true">🕵️</span>
+            <span>{incognito ? 'Incógnito activo' : 'Modo incógnito'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onAction('incognito', browserId)}
+            disabled={disabled}
+            className="h-9 px-3 rounded-xl border border-border bg-muted/50 active:bg-muted text-xs font-medium text-foreground/90 whitespace-nowrap disabled:opacity-30"
+          >
+            + Ventana privada
+          </button>
+        </div>
 
         <div className="flex flex-wrap gap-2">
           {quickSites.map((site) => (
             <button
               key={site.label}
               type="button"
-              onClick={() => onNavigate(site.query, browserId)}
+              onClick={() => onNavigate(site.query, browserId, incognito)}
               disabled={disabled}
               className="px-3 py-1.5 rounded-lg text-xs font-medium bg-muted/60 active:bg-muted text-foreground/90 border border-border/60"
             >

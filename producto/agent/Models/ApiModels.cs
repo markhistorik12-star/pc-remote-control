@@ -18,7 +18,8 @@ public record AppCatalogItem(
     string ExePath,
     string Arguments,
     string Kind,
-    bool Selected
+    bool Selected,
+    bool IsRunning = false
 );
 
 public record AgentConfigData
@@ -28,4 +29,5 @@ public record AgentConfigData
     public bool InitializedApps { get; set; } = false;
     public List<SavedAppEntry> SelectedApps { get; set; } = [];
     public List<SavedAppEntry> CustomApps { get; set; } = [];
+    public List<string> CustomScanFolders { get; set; } = [];
 }
