@@ -19,6 +19,9 @@ public static class Program
     [DllImport("psapi.dll")]
     private static extern int EmptyWorkingSet(IntPtr hwProc);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetProcessWorkingSetSize(IntPtr proc, IntPtr min, IntPtr max);
+
     [DllImport("user32.dll")]
     private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
 
@@ -26,10 +29,12 @@ public static class Program
     {
         try
         {
-            GC.Collect(2, GCCollectionMode.Forced, true, true);
+            GC.Collect(2, GCCollectionMode.Aggressive, true, true);
             GC.WaitForPendingFinalizers();
-            GC.Collect(2, GCCollectionMode.Forced, true, true);
-            EmptyWorkingSet(Process.GetCurrentProcess().Handle);
+            GC.Collect(2, GCCollectionMode.Aggressive, true, true);
+            var handle = Process.GetCurrentProcess().Handle;
+            SetProcessWorkingSetSize(handle, new IntPtr(-1), new IntPtr(-1));
+            EmptyWorkingSet(handle);
         }
         catch
         {
@@ -111,14 +116,15 @@ public static class Program
         // Start Kestrel HTTP server in background
         var serverTask = webApp.StartAsync(cts.Token);
 
-        // Background memory optimizer (runs 3s after start and every 5 minutes)
+        // Background memory optimizer (runs 1.5s after start and every 3 minutes)
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(3000, cts.Token);
+                await Task.Delay(1500, cts.Token);
+                appsService.TrimIconCache();
                 TrimMemory();
-                using var timer = new PeriodicTimer(TimeSpan.FromMinutes(5));
+                using var timer = new PeriodicTimer(TimeSpan.FromMinutes(3));
                 while (await timer.WaitForNextTickAsync(cts.Token))
                 {
                     appsService.TrimIconCache();

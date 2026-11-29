@@ -119,6 +119,14 @@ public class InstalledAppsService
                 _iconPngCache.TryRemove(key, out _);
             }
         }
+
+        lock (_scanLock)
+        {
+            if (_lastScanCache != null && (DateTime.UtcNow - _lastScanTime).TotalSeconds >= 60)
+            {
+                _lastScanCache = null;
+            }
+        }
     }
 
     private void EnsureDefaultAppsInitialized()

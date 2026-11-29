@@ -16,6 +16,7 @@ import { useTheme } from './hooks/useTheme';
 import {
   checkHealth,
   verifyConnection,
+  discoverPcsOnWifi,
   shutdown,
   restart,
   lock,
@@ -122,8 +123,41 @@ export default function App() {
       setConnectionStatus('checking');
       setLoadingApps(true);
 
-      const health = await checkHealth(profile.ip, profile.port, profile.token);
+      let targetIp = profile.ip;
+      let targetPort = profile.port;
+      let health = await checkHealth(targetIp, targetPort, profile.token);
       if (seq !== syncSeqRef.current) return;
+
+      // Auto-recover if the router assigned a new DHCP IP to this PC
+      if (!health.success && profile.hostname) {
+        const candidates = await discoverPcsOnWifi(profile.ip, profile.port);
+        if (seq !== syncSeqRef.current) return;
+
+        const match = candidates.find(
+          (pc) =>
+            pc.hostname.toLowerCase() === profile.hostname!.toLowerCase() &&
+            pc.ip !== profile.ip
+        );
+        if (match) {
+          const recovered = await checkHealth(match.ip, match.port, profile.token);
+          if (seq !== syncSeqRef.current) return;
+          if (recovered.success) {
+            targetIp = match.ip;
+            targetPort = match.port;
+            health = recovered;
+            upsertProfile({
+              id: profile.id,
+              name: profile.name,
+              icon: profile.icon,
+              ip: targetIp,
+              port: targetPort,
+              token: profile.token,
+              hostname: recovered.hostname || match.hostname,
+            });
+            showToast(`IP actualizada automáticamente a ${targetIp}`, 'success');
+          }
+        }
+      }
 
       if (!health.success) {
         setConnectionStatus('disconnected');
@@ -133,7 +167,7 @@ export default function App() {
 
       setConnectionStatus('connected');
 
-      const selected = await getSelectedApps(profile.ip, profile.port, profile.token);
+      const selected = await getSelectedApps(targetIp, targetPort, profile.token);
       if (seq !== syncSeqRef.current) return;
 
       if (selected.success) {
@@ -152,7 +186,7 @@ export default function App() {
 
       setLoadingApps(false);
     },
-    [updateProfileMeta]
+    [updateProfileMeta, upsertProfile, showToast]
   );
 
   // Switch active profile cleanly without bleeding apps/modals from another PC
