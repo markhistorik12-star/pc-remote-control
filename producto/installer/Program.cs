@@ -64,6 +64,12 @@ internal static class Program
             return;
         }
 
+        if (args.Any(a => a.Equals("--update", StringComparison.OrdinalIgnoreCase)))
+        {
+            PerformInstall(enableFirewall: false, enableAutoStart: true, launchAfter: true, null);
+            return;
+        }
+
         if (args.Any(a => a.Equals("--silent", StringComparison.OrdinalIgnoreCase)))
         {
             PerformInstall(enableFirewall: true, enableAutoStart: true, launchAfter: false, null);
@@ -420,7 +426,7 @@ internal sealed class InstallerForm : Form
             g.FillPath(verFill, verPath);
             g.DrawPath(verBorder, verPath);
             var sfCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-            g.DrawString("v1.6", verFont, verText, verRect, sfCenter);
+            g.DrawString("v1.7", verFont, verText, verRect, sfCenter);
         }
 
         using (var subFont = new Font("Segoe UI", 8.8f))

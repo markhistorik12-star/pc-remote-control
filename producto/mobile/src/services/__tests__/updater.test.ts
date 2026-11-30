@@ -1,0 +1,45 @@
+import { describe, it, expect } from 'vitest';
+import {
+  compareSemver,
+  isAllowedGitHubAssetUrl,
+  parseChangelogLines,
+} from '../updater';
+
+describe('Mobile Auto-Updater Service', () => {
+  it('compares semantic versions accurately', () => {
+    expect(compareSemver('v1.8.0', '1.7.0')).toBe(1);
+    expect(compareSemver('1.7.1', '1.7.0')).toBe(1);
+    expect(compareSemver('1.7.0', '1.7.0')).toBe(0);
+    expect(compareSemver('1.6.5', '1.7.0')).toBe(-1);
+  });
+
+  it('strictly validates official GitHub HTTPS release URLs', () => {
+    expect(
+      isAllowedGitHubAssetUrl(
+        'https://github.com/markhistorik12-star/pc-remote-control/releases/download/v1.8.0/PCRemote-Product.apk'
+      )
+    ).toBe(true);
+    expect(
+      isAllowedGitHubAssetUrl('https://objects.githubusercontent.com/assets/apk')
+    ).toBe(true);
+    expect(isAllowedGitHubAssetUrl('http://github.com/markhistorik12-star/pc-remote-control/a.apk')).toBe(false);
+    expect(isAllowedGitHubAssetUrl('https://evil.com/PCRemote-Product.apk')).toBe(false);
+  });
+
+  it('parses markdown release notes into clean headings and bullets', () => {
+    const items = parseChangelogLines(`## PC Remote Hub v1.8.0
+
+### Novedades
+- **Actualizaciones automáticas:** aviso dentro de la app.
+- Parche de \`Wi-Fi\`.
+
+### Archivos incluidos
+- PCRemote-Product.apk`);
+
+    expect(items).toEqual([
+      { kind: 'heading', text: 'Novedades' },
+      { kind: 'bullet', text: 'Actualizaciones automáticas: aviso dentro de la app.' },
+      { kind: 'bullet', text: 'Parche de Wi-Fi.' },
+    ]);
+  });
+});

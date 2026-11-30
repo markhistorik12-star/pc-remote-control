@@ -11,7 +11,9 @@ import ProfilesModal from './components/ProfilesModal';
 import ThemeModal from './components/ThemeModal';
 import DesktopViewerModal from './components/DesktopViewerModal';
 import FileTransferModal from './components/FileTransferModal';
+import UpdateModal, { UpdateBanner } from './components/UpdateModal';
 import ProfileAvatar, { ProfileIconGlyph } from './components/ProfileAvatar';
+import { checkAppUpdate, type AppUpdateInfo } from './services/updater';
 import { useSettings, type DeviceProfile } from './hooks/useSettings';
 import { useTheme } from './hooks/useTheme';
 import {
@@ -78,6 +80,9 @@ export default function App() {
   const [showCatalog, setShowCatalog] = useState(false);
   const [showDesktopViewer, setShowDesktopViewer] = useState(false);
   const [showFileTransfer, setShowFileTransfer] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [activeBrowser, setActiveBrowser] = useState<AppItem | null>(null);
   const [activeNotepad, setActiveNotepad] = useState<AppItem | null>(null);
   const [activeSteamApp, setActiveSteamApp] = useState<AppItem | null>(null);
@@ -104,6 +109,21 @@ export default function App() {
       setToast(null);
       toastTimerRef.current = null;
     }, 3500);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void checkAppUpdate().then((info) => {
+        if (!cancelled && info?.updateAvailable) {
+          setUpdateInfo(info);
+        }
+      });
+    }, 1800);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, []);
 
   useEffect(() => {
@@ -548,6 +568,14 @@ export default function App() {
           onAddDevice={openAddDeviceModal}
         />
 
+        {updateInfo?.updateAvailable && !updateBannerDismissed && (
+          <UpdateBanner
+            info={updateInfo}
+            onOpenDetails={() => setShowUpdateModal(true)}
+            onDismiss={() => setUpdateBannerDismissed(true)}
+          />
+        )}
+
         {/* Quick device switcher bar */}
         {profiles.length > 0 && (
           <div
@@ -803,6 +831,13 @@ export default function App() {
           activeProfileId={activeProfileId}
           profileStatuses={profileStatuses}
           onSyncProfiles={syncAllProfiles}
+          onNotify={showToast}
+        />
+
+        <UpdateModal
+          isOpen={showUpdateModal}
+          info={updateInfo}
+          onClose={() => setShowUpdateModal(false)}
           onNotify={showToast}
         />
 

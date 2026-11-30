@@ -15,10 +15,13 @@ public class PairingForm : Form
     private readonly ModernButton _copyBtn;
     private readonly ModernButton _regenBtn;
     private readonly ModernButton _folderBtn;
+    private readonly ModernButton _updateBannerBtn;
+    private readonly Action? _onOpenUpdate;
     private Bitmap? _qrBitmap;
     private string _currentIpPort = "";
     private string _currentToken = "";
     private string _spacedToken = "";
+    private UpdateInfo? _availableUpdate;
 
     private static readonly Color BgCanvas = Color.FromArgb(9, 9, 11);        // #09090B
     private static readonly Color BgCard = Color.FromArgb(18, 19, 24);        // #121318
@@ -27,9 +30,11 @@ public class PairingForm : Form
     private static readonly Color TextMuted = Color.FromArgb(148, 163, 184);
     private static readonly Color AccentSky = Color.FromArgb(56, 189, 248);
 
-    public PairingForm(AgentConfigService config, Icon appIcon)
+    public PairingForm(AgentConfigService config, Icon appIcon, Action? onOpenUpdate = null, UpdateInfo? availableUpdate = null)
     {
         _config = config;
+        _onOpenUpdate = onOpenUpdate;
+        _availableUpdate = availableUpdate;
         _brandBitmap = appIcon.ToBitmap();
 
         SetStyle(
@@ -120,8 +125,36 @@ public class PairingForm : Form
             catch { }
         };
 
-        Controls.AddRange([_copyBtn, _regenBtn, _folderBtn]);
+        _updateBannerBtn = new ModernButton
+        {
+            Text = _availableUpdate is { UpdateAvailable: true }
+                ? $"↑  Nueva versión v{_availableUpdate.LatestVersion} disponible — Ver novedades"
+                : "Buscar actualizaciones",
+            IsPrimary = false,
+            UseSuccessTone = _availableUpdate is { UpdateAvailable: true },
+            Bounds = new Rectangle(292, 350, 320, 32),
+            Font = new Font("Segoe UI Semibold", 8.5f, FontStyle.Bold)
+        };
+        _updateBannerBtn.Click += (_, _) => _onOpenUpdate?.Invoke();
+
+        Controls.AddRange([_copyBtn, _regenBtn, _folderBtn, _updateBannerBtn]);
         RefreshDisplay();
+    }
+
+    public void SetAvailableUpdate(UpdateInfo? info)
+    {
+        _availableUpdate = info;
+        if (info is { UpdateAvailable: true })
+        {
+            _updateBannerBtn.Text = $"↑  Nueva versión v{info.LatestVersion} disponible — Ver novedades";
+            _updateBannerBtn.UseSuccessTone = true;
+        }
+        else
+        {
+            _updateBannerBtn.Text = "Buscar actualizaciones";
+            _updateBannerBtn.UseSuccessTone = false;
+        }
+        _updateBannerBtn.Invalidate();
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -199,7 +232,7 @@ public class PairingForm : Form
             g.FillPath(verFill, verPath);
             g.DrawPath(verBorder, verPath);
             var sfCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-            g.DrawString("v1.6", verFont, verBrush, verRect, sfCenter);
+            g.DrawString("v1.7", verFont, verBrush, verRect, sfCenter);
         }
 
         using (var subFont = new Font("Segoe UI", 8.5f))
@@ -276,19 +309,6 @@ public class PairingForm : Form
         // Right Column: Stacked Connection Info Cards
         DrawInfoCard(g, new Rectangle(292, 94, 320, 68), "DIRECCIÓN IP / PUERTO (WIFI)", _currentIpPort, TextPrimary, 12.5f);
         DrawInfoCard(g, new Rectangle(292, 170, 320, 68), "TOKEN DE VINCULACIÓN", _spacedToken, AccentSky, 15f);
-
-        // Subtle footer hint under buttons
-        using (var footFont = new Font("Segoe UI", 8f))
-        using (var footBrush = new SolidBrush(Color.FromArgb(100, 116, 139)))
-        {
-            var sf = new StringFormat { Alignment = StringAlignment.Center };
-            g.DrawString(
-                "Se mantiene activo junto al reloj · Sin consumo en reposo",
-                footFont,
-                footBrush,
-                new RectangleF(292, 354, 320, 18),
-                sf);
-        }
     }
 
     private static void DrawInfoCard(Graphics g, Rectangle rect, string label, string value, Color valueColor, float fontSize)

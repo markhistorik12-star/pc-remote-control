@@ -12,8 +12,13 @@ public class TrayApplicationContext : ApplicationContext
     private readonly ContextMenuStrip _menu;
     private readonly Font _boldMenuFont;
     private readonly ToolStripMenuItem _autoStartItem;
+    private readonly ToolStripMenuItem _updateItem;
     private readonly SynchronizationContext _uiContext;
+    private readonly CancellationToken _shutdownToken;
     private PairingForm? _pairingForm;
+    private UpdateDialog? _updateDialog;
+    private UpdateInfo? _latestUpdate;
+    private string? _lastNotifiedVersion;
     private readonly Action _onShutdownRequested;
 
     public TrayApplicationContext(
@@ -24,6 +29,7 @@ public class TrayApplicationContext : ApplicationContext
         Action onShutdownRequested)
     {
         _config = config;
+        _shutdownToken = shutdownToken;
         _onShutdownRequested = onShutdownRequested;
         _uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         _appIcon = AppIconFactory.CreateTrayIcon();
@@ -36,6 +42,9 @@ public class TrayApplicationContext : ApplicationContext
             Font = _boldMenuFont
         };
         pairItem.Click += (_, _) => ShowPairingWindow();
+
+        _updateItem = new ToolStripMenuItem("Buscar actualizaciones...");
+        _updateItem.Click += (_, _) => _ = CheckForUpdatesInteractiveAsync();
 
         _autoStartItem = new ToolStripMenuItem("Iniciar automáticamente con Windows")
         {
@@ -53,6 +62,7 @@ public class TrayApplicationContext : ApplicationContext
         exitItem.Click += (_, _) => ExitCleanly();
 
         _menu.Items.Add(pairItem);
+        _menu.Items.Add(_updateItem);
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(_autoStartItem);
         _menu.Items.Add(new ToolStripSeparator());
@@ -61,7 +71,7 @@ public class TrayApplicationContext : ApplicationContext
         _notifyIcon = new NotifyIcon
         {
             Icon = _appIcon,
-            Text = $"PC Remote Hub ({AgentConfigService.GetPrimaryLanIp()}:{_config.GetPort()})",
+            Text = $"PC Remote Hub v{UpdateService.CurrentVersion} ({AgentConfigService.GetPrimaryLanIp()}:{_config.GetPort()})",
             ContextMenuStrip = _menu,
             Visible = true
         };
@@ -70,6 +80,13 @@ public class TrayApplicationContext : ApplicationContext
             if (e.Button == MouseButtons.Left)
             {
                 ShowPairingWindow();
+            }
+        };
+        _notifyIcon.BalloonTipClicked += (_, _) =>
+        {
+            if (_latestUpdate is { UpdateAvailable: true })
+            {
+                ShowUpdateDialog(_latestUpdate);
             }
         };
 
@@ -91,17 +108,121 @@ public class TrayApplicationContext : ApplicationContext
             }
         });
 
+        // Background auto-update check (5s after launch, then every 6 hours)
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), shutdownToken);
+                while (!shutdownToken.IsCancellationRequested)
+                {
+                    var info = await UpdateService.CheckForUpdateAsync(shutdownToken);
+                    if (info is { UpdateAvailable: true })
+                    {
+                        _uiContext.Post(_ => HandleBackgroundUpdateFound(info), null);
+                    }
+                    await Task.Delay(TimeSpan.FromHours(6), shutdownToken);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Shutdown
+            }
+            catch
+            {
+                // Ignore transient network failures
+            }
+        });
+
         if (showOnStartup)
         {
             _uiContext.Post(_ => ShowPairingWindow(), null);
         }
     }
 
+    private void HandleBackgroundUpdateFound(UpdateInfo info)
+    {
+        _latestUpdate = info;
+        _updateItem.Text = $"Actualizar a v{info.LatestVersion}...";
+        _pairingForm?.SetAvailableUpdate(info);
+
+        if (!string.Equals(_lastNotifiedVersion, info.LatestVersion, StringComparison.OrdinalIgnoreCase))
+        {
+            _lastNotifiedVersion = info.LatestVersion;
+            _notifyIcon.ShowBalloonTip(
+                8000,
+                $"PC Remote Hub v{info.LatestVersion} disponible",
+                "Haz clic aquí para ver las novedades y actualizar automáticamente.",
+                ToolTipIcon.Info);
+        }
+    }
+
+    private async Task CheckForUpdatesInteractiveAsync()
+    {
+        if (_latestUpdate is { UpdateAvailable: true })
+        {
+            ShowUpdateDialog(_latestUpdate);
+            return;
+        }
+
+        var info = await UpdateService.CheckForUpdateAsync(_shutdownToken);
+        _uiContext.Post(_ =>
+        {
+            if (info is null)
+            {
+                MessageBox.Show(
+                    "No se pudo conectar con GitHub para buscar actualizaciones. Verifica tu conexión a Internet.",
+                    "Buscar actualizaciones",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (info.UpdateAvailable)
+            {
+                _latestUpdate = info;
+                _updateItem.Text = $"Actualizar a v{info.LatestVersion}...";
+                _pairingForm?.SetAvailableUpdate(info);
+                ShowUpdateDialog(info);
+            }
+            else
+            {
+                MessageBox.Show(
+                    $"Ya tienes la última versión instalada (v{info.CurrentVersion}).",
+                    "PC Remote Hub actualizado",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+        }, null);
+    }
+
+    public void ShowUpdateDialog(UpdateInfo info)
+    {
+        if (_updateDialog != null && !_updateDialog.IsDisposed)
+        {
+            _updateDialog.BringToFront();
+            _updateDialog.Activate();
+            return;
+        }
+
+        _updateDialog = new UpdateDialog(info, _appIcon, ExitCleanly);
+        _updateDialog.FormClosed += (_, _) =>
+        {
+            _updateDialog?.Dispose();
+            _updateDialog = null;
+        };
+        _updateDialog.Show();
+    }
+
     public void ShowPairingWindow()
     {
         if (_pairingForm == null || _pairingForm.IsDisposed)
         {
-            _pairingForm = new PairingForm(_config, _appIcon);
+            _pairingForm = new PairingForm(
+                _config,
+                _appIcon,
+                onOpenUpdate: () => _ = CheckForUpdatesInteractiveAsync(),
+                availableUpdate: _latestUpdate);
             _pairingForm.FormClosed += (_, _) =>
             {
                 _pairingForm?.Dispose();
@@ -112,6 +233,7 @@ public class TrayApplicationContext : ApplicationContext
         }
         else
         {
+            _pairingForm.SetAvailableUpdate(_latestUpdate);
             _pairingForm.RefreshDisplay();
             if (_pairingForm.WindowState == FormWindowState.Minimized)
             {
@@ -125,6 +247,7 @@ public class TrayApplicationContext : ApplicationContext
     private void ExitCleanly()
     {
         _notifyIcon.Visible = false;
+        _updateDialog?.Close();
         _pairingForm?.Close();
         _onShutdownRequested();
         ExitThread();
@@ -138,6 +261,7 @@ public class TrayApplicationContext : ApplicationContext
             _notifyIcon.Dispose();
             _menu.Dispose();
             _boldMenuFont.Dispose();
+            _updateDialog?.Dispose();
             _pairingForm?.Dispose();
             _appIcon.Dispose();
         }
