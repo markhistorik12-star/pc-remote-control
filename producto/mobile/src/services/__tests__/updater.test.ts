@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   compareSemver,
   isAllowedGitHubAssetUrl,
+  sanitizeGitHubReleasePageUrl,
   parseChangelogLines,
 } from '../updater';
 
@@ -22,8 +23,18 @@ describe('Mobile Auto-Updater Service', () => {
     expect(
       isAllowedGitHubAssetUrl('https://objects.githubusercontent.com/assets/apk')
     ).toBe(true);
+    expect(
+      isAllowedGitHubAssetUrl('https://raw.githubusercontent.com/attacker/repo/main/evil.apk')
+    ).toBe(false);
+    expect(
+      isAllowedGitHubAssetUrl('https://github.com/markhistorik12-star/pc-remote-control/blob/main/a.apk')
+    ).toBe(false);
     expect(isAllowedGitHubAssetUrl('http://github.com/markhistorik12-star/pc-remote-control/a.apk')).toBe(false);
     expect(isAllowedGitHubAssetUrl('https://evil.com/PCRemote-Product.apk')).toBe(false);
+
+    expect(sanitizeGitHubReleasePageUrl('javascript:alert(1)')).toBe(
+      'https://github.com/markhistorik12-star/pc-remote-control/releases/latest'
+    );
   });
 
   it('parses markdown release notes into clean headings and bullets', () => {

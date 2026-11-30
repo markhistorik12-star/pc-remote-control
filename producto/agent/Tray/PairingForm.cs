@@ -223,16 +223,18 @@ public class PairingForm : Form
             var titleSize = g.MeasureString(titleText, titleFont);
 
             // Dynamic version badge next to title
-            var verRect = new Rectangle(76 + (int)titleSize.Width + 6, 21, 44, 20);
+            var verLabel = $"v{UpdateService.CurrentVersion}";
+            using var verFont = new Font("Segoe UI Semibold", 7.8f, FontStyle.Bold);
+            var verWidth = Math.Max(46, (int)Math.Ceiling(g.MeasureString(verLabel, verFont).Width) + 14);
+            var verRect = new Rectangle(76 + (int)titleSize.Width + 6, 21, verWidth, 20);
             using var verPath = AppIconFactory.RoundedRect(verRect, 10);
             using var verFill = new SolidBrush(Color.FromArgb(28, 56, 189, 248));
             using var verBorder = new Pen(Color.FromArgb(72, 56, 189, 248), 1f);
-            using var verFont = new Font("Segoe UI Semibold", 7.8f, FontStyle.Bold);
             using var verBrush = new SolidBrush(Color.FromArgb(125, 211, 252));
             g.FillPath(verFill, verPath);
             g.DrawPath(verBorder, verPath);
             var sfCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-            g.DrawString("v1.7", verFont, verBrush, verRect, sfCenter);
+            g.DrawString(verLabel, verFont, verBrush, verRect, sfCenter);
         }
 
         using (var subFont = new Font("Segoe UI", 8.5f))

@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
+import android.provider.Settings;
 import androidx.core.content.FileProvider;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -11,6 +12,7 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
@@ -19,6 +21,8 @@ import java.net.URL;
 @CapacitorPlugin(name = "AppUpdater")
 public class AppUpdaterPlugin extends Plugin {
 
+    private static final long MAX_APK_BYTES = 150L * 1024L * 1024L; // 150 MB hard cap
+
     private static boolean isAllowedUpdateUrl(String rawUrl) {
         if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
         try {
@@ -26,11 +30,25 @@ public class AppUpdaterPlugin extends Plugin {
             if (!"https".equalsIgnoreCase(parsed.getProtocol())) return false;
             String host = parsed.getHost().toLowerCase();
             if ("github.com".equals(host)) {
-                return parsed.getPath().toLowerCase().startsWith("/markhistorik12-star/pc-remote-control/");
+                return parsed.getPath().toLowerCase().startsWith("/markhistorik12-star/pc-remote-control/releases/download/");
             }
             return host.equals("objects.githubusercontent.com")
-                || host.equals("release-assets.githubusercontent.com")
-                || host.endsWith(".githubusercontent.com");
+                || host.equals("release-assets.githubusercontent.com");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static boolean hasValidApkMagicBytes(File apkFile) {
+        if (apkFile == null || !apkFile.exists() || apkFile.length() < 4096) return false;
+        try (FileInputStream fis = new FileInputStream(apkFile)) {
+            byte[] header = new byte[4];
+            int n = fis.read(header);
+            return n == 4
+                && header[0] == 0x50 // 'P'
+                && header[1] == 0x4B // 'K'
+                && header[2] == 0x03
+                && header[3] == 0x04;
         } catch (Exception e) {
             return false;
         }
@@ -44,8 +62,22 @@ public class AppUpdaterPlugin extends Plugin {
             return;
         }
 
+        Context ctx = getContext();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+            && !ctx.getPackageManager().canRequestPackageInstalls()) {
+            Intent permIntent = new Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:" + ctx.getPackageName())
+            );
+            permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(permIntent);
+            call.reject("Autoriza 'Instalar apps desconocidas' para PC Remote Hub y vuelve a tocar Actualizar.");
+            return;
+        }
+
         new Thread(() -> {
             HttpURLConnection conn = null;
+            File outFile = new File(ctx.getCacheDir(), "pcremote-update.apk");
             try {
                 String currentUrl = apkUrl.trim();
                 for (int redirect = 0; redirect < 6; redirect++) {
@@ -66,11 +98,12 @@ public class AppUpdaterPlugin extends Plugin {
                         || code == 308) {
                         String loc = conn.getHeaderField("Location");
                         conn.disconnect();
+                        conn = null;
                         if (loc == null || loc.isEmpty()) {
                             call.reject("Redirección inválida al descargar APK.");
                             return;
                         }
-                        currentUrl = loc;
+                        currentUrl = new URL(new URL(currentUrl), loc).toString();
                         continue;
                     }
                     break;
@@ -86,8 +119,11 @@ public class AppUpdaterPlugin extends Plugin {
                     ? conn.getContentLengthLong()
                     : conn.getContentLength();
 
-                Context ctx = getContext();
-                File outFile = new File(ctx.getCacheDir(), "pcremote-update.apk");
+                if (totalBytes > MAX_APK_BYTES) {
+                    call.reject("El APK supera el límite de seguridad permitido.");
+                    return;
+                }
+
                 if (outFile.exists()) {
                     //noinspection ResultOfMethodCallIgnored
                     outFile.delete();
@@ -100,8 +136,15 @@ public class AppUpdaterPlugin extends Plugin {
                     int lastPct = -1;
                     int read;
                     while ((read = in.read(buffer)) != -1) {
-                        out.write(buffer, 0, read);
                         downloaded += read;
+                        if (downloaded > MAX_APK_BYTES) {
+                            out.close();
+                            //noinspection ResultOfMethodCallIgnored
+                            outFile.delete();
+                            call.reject("El APK descargado excede el tamaño máximo permitido.");
+                            return;
+                        }
+                        out.write(buffer, 0, read);
                         if (totalBytes > 0) {
                             int pct = (int) Math.min(100L, (downloaded * 100L) / totalBytes);
                             if (pct != lastPct) {
@@ -113,6 +156,13 @@ public class AppUpdaterPlugin extends Plugin {
                         }
                     }
                     out.flush();
+                }
+
+                if (!hasValidApkMagicBytes(outFile)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    outFile.delete();
+                    call.reject("El paquete APK descargado está corrupto o no es válido.");
+                    return;
                 }
 
                 JSObject doneEvt = new JSObject();
@@ -135,6 +185,10 @@ public class AppUpdaterPlugin extends Plugin {
                 res.put("started", true);
                 call.resolve(res);
             } catch (Exception ex) {
+                if (outFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    outFile.delete();
+                }
                 call.reject("No se pudo descargar o abrir la actualización: " + ex.getMessage());
             } finally {
                 if (conn != null) {

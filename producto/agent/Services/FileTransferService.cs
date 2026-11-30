@@ -123,7 +123,45 @@ public sealed class FileTransferService
             return null;
         }
 
+        if (ContainsReparsePoint(fullRoot, combined))
+        {
+            return null;
+        }
+
         return combined;
+    }
+
+    private static bool ContainsReparsePoint(string fullRoot, string fullTarget)
+    {
+        try
+        {
+            var current = fullRoot;
+            if (Directory.Exists(current) && (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+            {
+                return true;
+            }
+
+            var rel = Path.GetRelativePath(fullRoot, fullTarget);
+            if (rel == "." || string.IsNullOrEmpty(rel)) return false;
+
+            foreach (var part in rel.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
+            {
+                current = Path.Combine(current, part);
+                if (File.Exists(current) || Directory.Exists(current))
+                {
+                    if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            return true;
+        }
+
+        return false;
     }
 
     public FileListResult ListDirectory(string? rootKey, string? relativeSubPath)
@@ -148,7 +186,7 @@ public sealed class FileTransferService
 
             foreach (var sub in dirInfo.EnumerateDirectories())
             {
-                if ((sub.Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0) continue;
+                if ((sub.Attributes & (FileAttributes.Hidden | FileAttributes.System | FileAttributes.ReparsePoint)) != 0) continue;
                 var rel = Path.GetRelativePath(rootFull, sub.FullName).Replace('\\', '/');
                 entries.Add(new FileEntryDto(
                     sub.Name,
@@ -160,7 +198,7 @@ public sealed class FileTransferService
 
             foreach (var file in dirInfo.EnumerateFiles())
             {
-                if ((file.Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0) continue;
+                if ((file.Attributes & (FileAttributes.Hidden | FileAttributes.System | FileAttributes.ReparsePoint)) != 0) continue;
                 if (HiddenNoiseNames.Contains(file.Name)) continue;
                 var rel = Path.GetRelativePath(rootFull, file.FullName).Replace('\\', '/');
                 entries.Add(new FileEntryDto(

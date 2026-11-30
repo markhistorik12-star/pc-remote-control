@@ -1,7 +1,9 @@
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
@@ -26,8 +28,65 @@ public class AgentConfigService
                 "PCRemoteHub")
             : customConfigDir;
         Directory.CreateDirectory(_configDir);
+        TryHardenDirectoryAcl(_configDir);
         _configPath = Path.Combine(_configDir, "config.json");
         _data = LoadOrCreate();
+        TryHardenFileAcl(_configPath);
+    }
+
+    public static void TryHardenDirectoryAcl(string directoryPath)
+    {
+        try
+        {
+            var currentUser = WindowsIdentity.GetCurrent().User;
+            if (currentUser is null) return;
+
+            var dirInfo = new DirectoryInfo(directoryPath);
+            if (!dirInfo.Exists) return;
+
+            var security = new DirectorySecurity();
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            var flags = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+
+            security.AddAccessRule(new FileSystemAccessRule(
+                currentUser, FileSystemRights.FullControl, flags, PropagationFlags.None, AccessControlType.Allow));
+            security.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), FileSystemRights.FullControl, flags, PropagationFlags.None, AccessControlType.Allow));
+            security.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), FileSystemRights.FullControl, flags, PropagationFlags.None, AccessControlType.Allow));
+
+            dirInfo.SetAccessControl(security);
+        }
+        catch
+        {
+            // Best-effort ACL hardening on NTFS volumes
+        }
+    }
+
+    public static void TryHardenFileAcl(string filePath)
+    {
+        try
+        {
+            var currentUser = WindowsIdentity.GetCurrent().User;
+            if (currentUser is null || !File.Exists(filePath)) return;
+
+            var fileInfo = new FileInfo(filePath);
+            var security = new FileSecurity();
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+
+            security.AddAccessRule(new FileSystemAccessRule(
+                currentUser, FileSystemRights.FullControl, AccessControlType.Allow));
+            security.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), FileSystemRights.FullControl, AccessControlType.Allow));
+            security.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), FileSystemRights.FullControl, AccessControlType.Allow));
+
+            fileInfo.SetAccessControl(security);
+        }
+        catch
+        {
+            // Best-effort ACL hardening on NTFS volumes
+        }
     }
 
     private AgentConfigData LoadOrCreate()
@@ -72,6 +131,7 @@ public class AgentConfigService
         var tempPath = _configPath + ".tmp";
         File.WriteAllText(tempPath, json);
         File.Move(tempPath, _configPath, overwrite: true);
+        TryHardenFileAcl(_configPath);
     }
 
     public string GetToken()

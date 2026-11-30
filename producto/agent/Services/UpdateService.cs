@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -17,16 +18,20 @@ public sealed record UpdateInfo(
 
 public static class UpdateService
 {
-    public const string CurrentVersion = "1.7.0";
+    public const string CurrentVersion = "1.7.1";
     public const string RepoOwner = "markhistorik12-star";
     public const string RepoName = "pc-remote-control";
+    public const long MaxInstallerBytes = 300L * 1024 * 1024; // 300 MB hard cap
+
+    private static readonly string CanonicalReleasesUrl =
+        $"https://github.com/{RepoOwner}/{RepoName}/releases/latest";
 
     private static readonly string LatestReleaseApiUrl =
         $"https://api.github.com/repos/{RepoOwner}/{RepoName}/releases/latest";
 
-    private static readonly HttpClient SharedHttp = CreateHttpClient();
+    private static readonly HttpClient SharedHttp = CreateApiHttpClient();
 
-    private static HttpClient CreateHttpClient()
+    private static HttpClient CreateApiHttpClient()
     {
         var client = new HttpClient
         {
@@ -69,18 +74,31 @@ public static class UpdateService
     public static bool IsAllowedDownloadUrl(string? url)
     {
         if (string.IsNullOrWhiteSpace(url)) return false;
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)) return false;
         if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) return false;
 
         var host = uri.Host.ToLowerInvariant();
         if (host == "github.com")
         {
-            return uri.AbsolutePath.StartsWith($"/{RepoOwner}/{RepoName}/", StringComparison.OrdinalIgnoreCase);
+            return uri.AbsolutePath.StartsWith($"/{RepoOwner}/{RepoName}/releases/download/", StringComparison.OrdinalIgnoreCase);
         }
-        return host == "objects.githubusercontent.com" ||
-               host == "release-assets.githubusercontent.com" ||
-               host.EndsWith(".githubusercontent.com", StringComparison.Ordinal);
+
+        // Only official GitHub Release binary CDN hosts (blocks raw.githubusercontent.com / gist / avatars)
+        return host is "objects.githubusercontent.com" or "release-assets.githubusercontent.com";
     }
+
+    public static bool IsAllowedReleasePageUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return false;
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)) return false;
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) return false;
+
+        return uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase) &&
+               uri.AbsolutePath.StartsWith($"/{RepoOwner}/{RepoName}/releases", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static string SanitizeReleasePageUrl(string? candidate) =>
+        IsAllowedReleasePageUrl(candidate) ? candidate!.Trim() : CanonicalReleasesUrl;
 
     public static string FormatReleaseNotes(string? rawMarkdown)
     {
@@ -97,7 +115,6 @@ public static class UpdateService
             if (line.StartsWith("## PC Remote Hub", StringComparison.OrdinalIgnoreCase)) continue;
             if (line.StartsWith("### Archivos incluidos", StringComparison.OrdinalIgnoreCase)) break;
 
-            // Convert markdown headings into clean section titles
             if (line.StartsWith("### ") || line.StartsWith("## "))
             {
                 var heading = line.TrimStart('#', ' ');
@@ -106,7 +123,6 @@ public static class UpdateService
                 continue;
             }
 
-            // Strip markdown bold/italic/backticks cleanly
             var clean = Regex.Replace(line, @"\*\*(.+?)\*\*", "$1");
             clean = Regex.Replace(clean, @"`([^`]+)`", "$1");
             clean = Regex.Replace(clean, @"\*(.+?)\*", "$1");
@@ -144,9 +160,8 @@ public static class UpdateService
                 : $"PC Remote Hub v{latestClean}";
 
             var body = root.TryGetProperty("body", out var bodyEl) ? bodyEl.GetString() ?? "" : "";
-            var htmlUrl = root.TryGetProperty("html_url", out var htmlEl)
-                ? htmlEl.GetString() ?? $"https://github.com/{RepoOwner}/{RepoName}/releases/latest"
-                : $"https://github.com/{RepoOwner}/{RepoName}/releases/latest";
+            var rawHtmlUrl = root.TryGetProperty("html_url", out var htmlEl) ? htmlEl.GetString() : null;
+            var htmlUrl = SanitizeReleasePageUrl(rawHtmlUrl);
 
             string? installerUrl = null;
             if (root.TryGetProperty("assets", out var assetsEl) && assetsEl.ValueKind == JsonValueKind.Array)
@@ -197,64 +212,154 @@ public static class UpdateService
         }
 
         var safeVer = Regex.Replace(info.LatestVersion, @"[^0-9A-Za-z._-]", "");
-        var tempInstaller = Path.Combine(Path.GetTempPath(), $"PCRemote-Setup-{safeVer}.exe");
+        if (string.IsNullOrWhiteSpace(safeVer)) safeVer = "latest";
+
+        // Store inside user-private LocalAppData directory instead of shared world-writable %TEMP%
+        var updatesDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "PCRemoteHub",
+            "Updates");
+        Directory.CreateDirectory(updatesDir);
+        AgentConfigService.TryHardenDirectoryAcl(updatesDir);
+
+        var tempInstaller = Path.Combine(updatesDir, $"PCRemote-Setup-{safeVer}.exe");
 
         try
         {
-            using var downloadClient = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+            using var handler = new SocketsHttpHandler
+            {
+                AllowAutoRedirect = false,
+                ConnectTimeout = TimeSpan.FromSeconds(15)
+            };
+            using var downloadClient = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(10) };
             downloadClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("PCRemoteHub-Agent", CurrentVersion));
 
-            using var resp = await downloadClient.GetAsync(info.InstallerDownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct);
-            if (!resp.IsSuccessStatusCode)
-            {
-                return (false, $"Error al descargar (HTTP {(int)resp.StatusCode}).");
-            }
+            HttpResponseMessage? resp = null;
+            var currentUrl = info.InstallerDownloadUrl.Trim();
 
-            var totalBytes = resp.Content.Headers.ContentLength ?? -1L;
-            await using (var remoteStream = await resp.Content.ReadAsStreamAsync(ct))
-            await using (var fileStream = new FileStream(tempInstaller, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+            try
             {
-                var buffer = new byte[81920];
-                long readTotal = 0;
-                int lastPct = -1;
-                int bytesRead;
-
-                while ((bytesRead = await remoteStream.ReadAsync(buffer, ct)) > 0)
+                for (int hop = 0; hop < 6; hop++)
                 {
-                    await fileStream.WriteAsync(buffer.AsMemory(0, bytesRead), ct);
-                    readTotal += bytesRead;
-                    if (totalBytes > 0)
+                    if (!IsAllowedDownloadUrl(currentUrl))
                     {
-                        var pct = (int)Math.Min(100, (readTotal * 100L) / totalBytes);
-                        if (pct != lastPct)
+                        return (false, "Redirección de descarga bloqueada por seguridad.");
+                    }
+
+                    resp = await downloadClient.GetAsync(currentUrl, HttpCompletionOption.ResponseHeadersRead, ct);
+                    if (resp.StatusCode is HttpStatusCode.Moved or HttpStatusCode.Found or HttpStatusCode.SeeOther or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect)
+                    {
+                        var nextLoc = resp.Headers.Location;
+                        resp.Dispose();
+                        resp = null;
+                        if (nextLoc is null)
                         {
-                            lastPct = pct;
-                            progress?.Report(pct);
+                            return (false, "Redirección inválida al descargar actualización.");
+                        }
+                        var resolvedUri = nextLoc.IsAbsoluteUri ? nextLoc : new Uri(new Uri(currentUrl), nextLoc);
+                        currentUrl = resolvedUri.AbsoluteUri;
+                        continue;
+                    }
+                    break;
+                }
+
+                if (resp is null || !resp.IsSuccessStatusCode)
+                {
+                    var code = resp != null ? (int)resp.StatusCode : 0;
+                    return (false, $"Error al descargar (HTTP {code}).");
+                }
+
+                var totalBytes = resp.Content.Headers.ContentLength ?? -1L;
+                if (totalBytes > MaxInstallerBytes)
+                {
+                    return (false, "El archivo supera el tamaño máximo permitido.");
+                }
+
+                await using (var remoteStream = await resp.Content.ReadAsStreamAsync(ct))
+                await using (var fileStream = new FileStream(tempInstaller, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+                {
+                    var buffer = new byte[81920];
+                    long readTotal = 0;
+                    int lastPct = -1;
+                    int bytesRead;
+
+                    while ((bytesRead = await remoteStream.ReadAsync(buffer, ct)) > 0)
+                    {
+                        readTotal += bytesRead;
+                        if (readTotal > MaxInstallerBytes)
+                        {
+                            fileStream.Close();
+                            TryDeleteQuietly(tempInstaller);
+                            return (false, "El archivo descargado excede el tamaño máximo permitido.");
+                        }
+
+                        await fileStream.WriteAsync(buffer.AsMemory(0, bytesRead), ct);
+                        if (totalBytes > 0)
+                        {
+                            var pct = (int)Math.Min(100, (readTotal * 100L) / totalBytes);
+                            if (pct != lastPct)
+                            {
+                                lastPct = pct;
+                                progress?.Report(pct);
+                            }
                         }
                     }
                 }
             }
+            finally
+            {
+                resp?.Dispose();
+            }
+
+            // Verify Windows PE 'MZ' magic bytes before executing downloaded installer
+            if (!HasValidPeHeader(tempInstaller))
+            {
+                TryDeleteQuietly(tempInstaller);
+                return (false, "El instalador descargado está corrupto o no es un ejecutable válido.");
+            }
 
             progress?.Report(100);
 
-            Process.Start(new ProcessStartInfo
+            var psi = new ProcessStartInfo
             {
                 FileName = tempInstaller,
-                Arguments = "--update",
-                UseShellExecute = true
-            });
+                UseShellExecute = false
+            };
+            psi.ArgumentList.Add("--update");
+            Process.Start(psi);
 
             return (true, "Actualización descargada. Instalando y reiniciando...");
         }
         catch (OperationCanceledException)
         {
-            try { if (File.Exists(tempInstaller)) File.Delete(tempInstaller); } catch { }
+            TryDeleteQuietly(tempInstaller);
             return (false, "Descarga cancelada.");
         }
         catch (Exception ex)
         {
-            try { if (File.Exists(tempInstaller)) File.Delete(tempInstaller); } catch { }
+            TryDeleteQuietly(tempInstaller);
             return (false, $"Error al descargar actualización: {ex.Message}");
         }
+    }
+
+    private static bool HasValidPeHeader(string filePath)
+    {
+        try
+        {
+            var info = new FileInfo(filePath);
+            if (!info.Exists || info.Length < 4096) return false;
+            Span<byte> header = stackalloc byte[2];
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            return fs.Read(header) == 2 && header[0] == 0x4D && header[1] == 0x5A; // 'MZ'
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void TryDeleteQuietly(string path)
+    {
+        try { if (File.Exists(path)) File.Delete(path); } catch { }
     }
 }

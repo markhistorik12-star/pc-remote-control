@@ -83,6 +83,7 @@ export default function App() {
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [activeBrowser, setActiveBrowser] = useState<AppItem | null>(null);
   const [activeNotepad, setActiveNotepad] = useState<AppItem | null>(null);
   const [activeSteamApp, setActiveSteamApp] = useState<AppItem | null>(null);
@@ -555,6 +556,30 @@ export default function App() {
     if (res.success) scheduleQuickRunningSync();
   };
 
+  const handleManualCheckUpdate = async () => {
+    if (checkingUpdate) return;
+    if (updateInfo?.updateAvailable) {
+      setShowUpdateModal(true);
+      return;
+    }
+    setCheckingUpdate(true);
+    const info = await checkAppUpdate();
+    setCheckingUpdate(false);
+
+    if (!info) {
+      showToast('No se pudo conectar con GitHub para buscar actualizaciones.', 'error');
+      return;
+    }
+
+    if (info.updateAvailable) {
+      setUpdateInfo(info);
+      setUpdateBannerDismissed(false);
+      setShowUpdateModal(true);
+    } else {
+      showToast(`Ya tienes la última versión (v${info.currentVersion})`, 'success');
+    }
+  };
+
   const isConfigured = Boolean(activeProfile?.ip && activeProfile?.token);
 
   return (
@@ -563,6 +588,9 @@ export default function App() {
         <Header
           activeProfileName={activeProfile?.name}
           profileCount={profiles.length}
+          hasUpdate={Boolean(updateInfo?.updateAvailable)}
+          checkingUpdate={checkingUpdate}
+          onCheckUpdate={() => void handleManualCheckUpdate()}
           onOpenThemes={() => setShowThemes(true)}
           onOpenProfiles={() => setShowProfiles(true)}
           onAddDevice={openAddDeviceModal}

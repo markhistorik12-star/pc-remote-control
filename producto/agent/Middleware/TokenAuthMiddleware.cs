@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using PCRemote.Agent.Services;
@@ -7,13 +8,16 @@ namespace PCRemote.Agent.Middleware;
 
 public class TokenAuthMiddleware
 {
-    private const int MaxFailedAttempts = 8;
+    private const int MaxFailedAttemptsPerIp = 8;
+    private const int MaxGlobalFailedAttempts = 24;
     private static readonly TimeSpan WindowDuration = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan LockoutDuration = TimeSpan.FromMinutes(1);
 
     private sealed record AttemptTracker(int Count, DateTime WindowStartUtc, DateTime LockedUntilUtc);
 
     private readonly ConcurrentDictionary<string, AttemptTracker> _failedByIp = new(StringComparer.Ordinal);
+    private readonly object _globalRateLock = new();
+    private AttemptTracker _globalTracker = new(0, DateTime.MinValue, DateTime.MinValue);
     private readonly RequestDelegate _next;
     private readonly AgentConfigService _config;
     private long _requestCounter;
@@ -24,8 +28,43 @@ public class TokenAuthMiddleware
         _config = config;
     }
 
+    public static bool IsAllowedHostHeader(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host)) return true;
+        var clean = host.Trim().Trim('[', ']');
+        if (clean.Equals("localhost", StringComparison.OrdinalIgnoreCase)) return true;
+        if (IPAddress.TryParse(clean, out _)) return true;
+
+        var machine = Environment.MachineName;
+        if (!string.IsNullOrWhiteSpace(machine) &&
+            (clean.Equals(machine, StringComparison.OrdinalIgnoreCase) ||
+             clean.Equals($"{machine}.local", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
     public async Task InvokeAsync(HttpContext context)
     {
+        context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+        context.Response.Headers["X-Frame-Options"] = "DENY";
+
+        // DNS Rebinding defense: reject requests carrying arbitrary external domain Host headers
+        var reqHost = context.Request.Host.Host;
+        if (!IsAllowedHostHeader(reqHost))
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            context.Response.ContentType = "application/json";
+            await context.Response.WriteAsync(JsonSerializer.Serialize(new
+            {
+                success = false,
+                message = "Encabezado Host no permitido"
+            }));
+            return;
+        }
+
         if (HttpMethods.IsOptions(context.Request.Method))
         {
             await _next(context);
@@ -33,7 +72,8 @@ public class TokenAuthMiddleware
         }
 
         var path = context.Request.Path.Value?.ToLowerInvariant() ?? "";
-        if (path is "/" or "/health" or "/api/discover")
+        // Only root ping and minimal LAN discovery remain public; /health requires valid Bearer token
+        if (path is "/" or "/api/discover")
         {
             await _next(context);
             return;
@@ -47,10 +87,16 @@ public class TokenAuthMiddleware
             PruneExpiredTrackers(now);
         }
 
-        if (_failedByIp.TryGetValue(clientKey, out var existing) && existing.LockedUntilUtc > now)
+        if (IsGlobalLockedOut(now, out var globalRetrySec) ||
+            (_failedByIp.TryGetValue(clientKey, out var existing) && existing.LockedUntilUtc > now))
         {
+            var ipRetrySec = _failedByIp.TryGetValue(clientKey, out var ex) && ex.LockedUntilUtc > now
+                ? (int)Math.Ceiling((ex.LockedUntilUtc - now).TotalSeconds)
+                : 0;
+            var retrySec = Math.Max(1, Math.Max(globalRetrySec, ipRetrySec));
+
             context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
-            context.Response.Headers.RetryAfter = ((int)Math.Ceiling((existing.LockedUntilUtc - now).TotalSeconds)).ToString();
+            context.Response.Headers.RetryAfter = retrySec.ToString();
             context.Response.ContentType = "application/json";
             await context.Response.WriteAsync(JsonSerializer.Serialize(new
             {
@@ -99,6 +145,20 @@ public class TokenAuthMiddleware
         await _next(context);
     }
 
+    private bool IsGlobalLockedOut(DateTime now, out int retrySeconds)
+    {
+        lock (_globalRateLock)
+        {
+            if (_globalTracker.LockedUntilUtc > now)
+            {
+                retrySeconds = (int)Math.Ceiling((_globalTracker.LockedUntilUtc - now).TotalSeconds);
+                return true;
+            }
+            retrySeconds = 0;
+            return false;
+        }
+    }
+
     private void RecordFailedAttempt(string clientKey, DateTime now)
     {
         _failedByIp.AddOrUpdate(
@@ -112,9 +172,23 @@ public class TokenAuthMiddleware
                 }
 
                 var nextCount = prev.Count + 1;
-                var lockUntil = nextCount >= MaxFailedAttempts ? now.Add(LockoutDuration) : DateTime.MinValue;
+                var lockUntil = nextCount >= MaxFailedAttemptsPerIp ? now.Add(LockoutDuration) : DateTime.MinValue;
                 return new AttemptTracker(nextCount, prev.WindowStartUtc, lockUntil);
             });
+
+        lock (_globalRateLock)
+        {
+            if (now - _globalTracker.WindowStartUtc > WindowDuration)
+            {
+                _globalTracker = new AttemptTracker(1, now, DateTime.MinValue);
+            }
+            else
+            {
+                var nextGlobal = _globalTracker.Count + 1;
+                var lockUntil = nextGlobal >= MaxGlobalFailedAttempts ? now.Add(LockoutDuration) : _globalTracker.LockedUntilUtc;
+                _globalTracker = new AttemptTracker(nextGlobal, _globalTracker.WindowStartUtc, lockUntil);
+            }
+        }
     }
 
     private void PruneExpiredTrackers(DateTime now)

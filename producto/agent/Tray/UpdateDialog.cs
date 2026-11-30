@@ -212,7 +212,8 @@ public sealed class UpdateDialog : Form
         {
             try
             {
-                Process.Start(new ProcessStartInfo { FileName = _info.HtmlUrl, UseShellExecute = true });
+                var safePageUrl = UpdateService.SanitizeReleasePageUrl(_info.HtmlUrl);
+                Process.Start(new ProcessStartInfo { FileName = safePageUrl, UseShellExecute = true });
             }
             catch { }
             Close();

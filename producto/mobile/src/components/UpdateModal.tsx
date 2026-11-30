@@ -1,5 +1,9 @@
 import { useState } from 'react';
-import { downloadAndInstallApk, type AppUpdateInfo } from '../services/updater';
+import {
+  downloadAndInstallApk,
+  sanitizeGitHubReleasePageUrl,
+  type AppUpdateInfo,
+} from '../services/updater';
 import { XIcon } from './ui/Icons';
 
 interface UpdateBannerProps {
@@ -72,7 +76,7 @@ export default function UpdateModal({ isOpen, info, onClose, onNotify }: UpdateM
   const handleInstall = async () => {
     if (downloading) return;
     if (!info.apkDownloadUrl) {
-      window.open(info.htmlUrl, '_blank', 'noopener,noreferrer');
+      window.open(sanitizeGitHubReleasePageUrl(info.htmlUrl), '_blank', 'noopener,noreferrer');
       onClose();
       return;
     }

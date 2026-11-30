@@ -36,7 +36,7 @@ public static class AgentEndpoints
             Results.Ok(new
             {
                 product = "PCRemoteHub",
-                version = "1.6.0",
+                version = UpdateService.CurrentVersion,
                 hostname = Environment.MachineName,
                 ip = AgentConfigService.GetPrimaryLanIp(),
                 port = cfg.GetPort()

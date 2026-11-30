@@ -1,8 +1,11 @@
-import { DevicesIcon, PaletteIcon, PlusIcon } from './ui/Icons';
+import { DevicesIcon, PaletteIcon, PlusIcon, RefreshCwIcon } from './ui/Icons';
 
 interface HeaderProps {
   activeProfileName?: string;
   profileCount: number;
+  hasUpdate?: boolean;
+  checkingUpdate?: boolean;
+  onCheckUpdate: () => void;
   onOpenThemes: () => void;
   onOpenProfiles: () => void;
   onAddDevice: () => void;
@@ -11,6 +14,9 @@ interface HeaderProps {
 export default function Header({
   activeProfileName,
   profileCount,
+  hasUpdate,
+  checkingUpdate,
+  onCheckUpdate,
   onOpenThemes,
   onOpenProfiles,
   onAddDevice,
@@ -27,6 +33,24 @@ export default function Header({
       </div>
 
       <div className="flex items-center gap-1.5 flex-shrink-0">
+        <button
+          type="button"
+          onClick={onCheckUpdate}
+          disabled={checkingUpdate}
+          title={hasUpdate ? 'Actualización disponible' : 'Buscar actualizaciones'}
+          className={`relative w-10 h-10 flex items-center justify-center rounded-xl border bg-card active:bg-muted transition-colors disabled:opacity-60 ${
+            hasUpdate ? 'border-emerald-500/60 text-emerald-400' : 'border-border text-muted-foreground'
+          }`}
+          aria-label="Buscar actualizaciones"
+        >
+          <RefreshCwIcon className={`w-4 h-4 ${hasUpdate ? 'text-emerald-400' : 'text-primary'} ${checkingUpdate ? 'animate-spin' : ''}`} />
+          {hasUpdate && (
+            <span
+              className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-emerald-400 ring-2 ring-card"
+              aria-hidden="true"
+            />
+          )}
+        </button>
         <button
           type="button"
           onClick={onOpenThemes}

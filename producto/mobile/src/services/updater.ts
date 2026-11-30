@@ -1,8 +1,9 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 
-export const APP_VERSION = '1.7.0';
+export const APP_VERSION = '1.7.1';
 const REPO_OWNER = 'markhistorik12-star';
 const REPO_NAME = 'pc-remote-control';
+const CANONICAL_RELEASES_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
 const LATEST_RELEASE_API = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
 
 export interface ChangelogItem {
@@ -56,16 +57,35 @@ export function isAllowedGitHubAssetUrl(rawUrl: string | null | undefined): bool
     if (parsed.protocol !== 'https:') return false;
     const host = parsed.hostname.toLowerCase();
     if (host === 'github.com') {
-      return parsed.pathname.toLowerCase().startsWith(`/${REPO_OWNER}/${REPO_NAME}/`);
+      return parsed.pathname
+        .toLowerCase()
+        .startsWith(`/${REPO_OWNER}/${REPO_NAME}/releases/download/`);
     }
     return (
       host === 'objects.githubusercontent.com' ||
-      host === 'release-assets.githubusercontent.com' ||
-      host.endsWith('.githubusercontent.com')
+      host === 'release-assets.githubusercontent.com'
     );
   } catch {
     return false;
   }
+}
+
+export function isAllowedGitHubReleasePageUrl(rawUrl: string | null | undefined): boolean {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return false;
+    return (
+      parsed.hostname.toLowerCase() === 'github.com' &&
+      parsed.pathname.toLowerCase().startsWith(`/${REPO_OWNER}/${REPO_NAME}/releases`)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeGitHubReleasePageUrl(rawUrl: string | null | undefined): string {
+  return isAllowedGitHubReleasePageUrl(rawUrl) ? rawUrl!.trim() : CANONICAL_RELEASES_URL;
 }
 
 export function parseChangelogLines(rawMarkdown: string | null | undefined): ChangelogItem[] {
@@ -146,7 +166,7 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo | null> {
       title: data.name?.trim() || `PC Remote Hub v${latestVersion}`,
       changelog: parseChangelogLines(data.body),
       apkDownloadUrl,
-      htmlUrl: data.html_url || `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest`,
+      htmlUrl: sanitizeGitHubReleasePageUrl(data.html_url),
       publishedAt: data.published_at,
     };
   } catch {

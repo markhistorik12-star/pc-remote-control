@@ -296,12 +296,36 @@ public class InstalledAppsService
             .ToList();
     }
 
+    public static bool IsSafeLocalWindowsPath(string? candidatePath)
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath)) return false;
+        var clean = candidatePath.Trim().Trim('"');
+        if (clean.Contains('\0') || clean.Contains('\r') || clean.Contains('\n')) return false;
+
+        // Block UNC / SMB paths (\\server\share, //server/share, \\?\UNC\...) to prevent outbound NetNTLMv2 leaks
+        if (clean.StartsWith(@"\\", StringComparison.Ordinal) ||
+            clean.StartsWith("//", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // Must start with a local drive letter like C:\ or G:/
+        if (clean.Length < 3 || !char.IsAsciiLetter(clean[0]) || clean[1] != ':' || (clean[2] != '\\' && clean[2] != '/'))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
     public (bool Success, string Message, AppCatalogItem? Added) AddCustomExe(string name, string exePath)
     {
         var cleanPath = exePath.Trim().Trim('"');
-        if (!File.Exists(cleanPath) || !cleanPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        if (!IsSafeLocalWindowsPath(cleanPath) ||
+            !cleanPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+            !File.Exists(cleanPath))
         {
-            return (false, "No se encontró el archivo .exe en esa ruta.", null);
+            return (false, "Ingresa una ruta local válida a un archivo .exe en este PC.", null);
         }
 
         var cleanName = string.IsNullOrWhiteSpace(name)
@@ -320,14 +344,31 @@ public class InstalledAppsService
     public (bool Success, string Message, IReadOnlyList<AppCatalogItem> Catalog) AddCustomFolderAndScan(string folderPath)
     {
         var cleanFolder = folderPath.Trim().Trim('"');
-        if (string.IsNullOrWhiteSpace(cleanFolder) || !Directory.Exists(cleanFolder))
+        if (!IsSafeLocalWindowsPath(cleanFolder))
+        {
+            return (false, "Ingresa una carpeta local válida del disco (ej: D:\\Juegos).", []);
+        }
+
+        string fullDir;
+        try { fullDir = Path.GetFullPath(cleanFolder); }
+        catch { return (false, "Ruta de carpeta no válida.", []); }
+
+        var rootDir = Path.GetPathRoot(fullDir) ?? "";
+        var winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        if (fullDir.Equals(rootDir, StringComparison.OrdinalIgnoreCase) ||
+            (!string.IsNullOrWhiteSpace(winDir) && fullDir.StartsWith(winDir, StringComparison.OrdinalIgnoreCase)))
+        {
+            return (false, "Por seguridad no se permite escanear la raíz del disco ni la carpeta Windows.", []);
+        }
+
+        if (!Directory.Exists(fullDir))
         {
             return (false, "No se encontró esa carpeta en el PC.", []);
         }
 
-        _config.AddCustomScanFolder(cleanFolder);
+        _config.AddCustomScanFolder(fullDir);
         var updatedCatalog = GetFullCatalog(forceRefresh: true);
-        return (true, $"Carpeta escaneada: {Path.GetFileName(cleanFolder.TrimEnd('\\', '/'))}", updatedCatalog);
+        return (true, $"Carpeta escaneada: {Path.GetFileName(fullDir.TrimEnd('\\', '/'))}", updatedCatalog);
     }
 
     public SavedAppEntry? FindAppById(string id)

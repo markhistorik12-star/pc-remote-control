@@ -87,6 +87,38 @@ public sealed class SecurityAndServicesTests : IDisposable
         var lockedCtx = CreateHttpContext("POST", "/api/pair/verify", attackerIp, bearerToken: validToken);
         await middleware.InvokeAsync(lockedCtx);
         Assert.Equal(StatusCodes.Status429TooManyRequests, lockedCtx.Response.StatusCode);
+
+        // 5. /health requires valid Bearer token (prevents unauthenticated LAN hostname spoofing)
+        var unauthHealth = CreateHttpContext("GET", "/health", "192.168.0.77");
+        await middleware.InvokeAsync(unauthHealth);
+        Assert.Equal(StatusCodes.Status401Unauthorized, unauthHealth.Response.StatusCode);
+
+        var authHealth = CreateHttpContext("GET", "/health", "192.168.0.77", bearerToken: validToken);
+        await middleware.InvokeAsync(authHealth);
+        Assert.Equal(200, authHealth.Response.StatusCode);
+        Assert.Equal("nosniff", authHealth.Response.Headers["X-Content-Type-Options"].ToString());
+
+        // 6. DNS Rebinding protection blocks external domain Host headers
+        var dnsRebindCtx = CreateHttpContext("GET", "/api/discover", "192.168.0.88");
+        dnsRebindCtx.Request.Host = new HostString("attacker-rebind.example.com", 5050);
+        await middleware.InvokeAsync(dnsRebindCtx);
+        Assert.Equal(StatusCodes.Status403Forbidden, dnsRebindCtx.Response.StatusCode);
+
+        Assert.True(TokenAuthMiddleware.IsAllowedHostHeader("localhost"));
+        Assert.True(TokenAuthMiddleware.IsAllowedHostHeader("192.168.1.25"));
+        Assert.False(TokenAuthMiddleware.IsAllowedHostHeader("evil.com"));
+    }
+
+    [Fact]
+    public void InstalledAppsService_BlocksUncSmbPaths_PreventingNetNtlmLeak()
+    {
+        Assert.False(InstalledAppsService.IsSafeLocalWindowsPath(@"\\198.51.100.10\share\evil.exe"));
+        Assert.False(InstalledAppsService.IsSafeLocalWindowsPath(@"//198.51.100.10/share/evil.exe"));
+        Assert.False(InstalledAppsService.IsSafeLocalWindowsPath(@"\\?\UNC\evil\share\app.exe"));
+        Assert.False(InstalledAppsService.IsSafeLocalWindowsPath("relative\\app.exe"));
+
+        Assert.True(InstalledAppsService.IsSafeLocalWindowsPath(@"G:\Jueguitos\BT4decomp\BT4decomp.exe"));
+        Assert.True(InstalledAppsService.IsSafeLocalWindowsPath(@"C:\Games\Port\Game.exe"));
     }
 
     [Theory]
