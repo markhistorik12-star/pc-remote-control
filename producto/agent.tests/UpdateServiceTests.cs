@@ -65,4 +65,29 @@ public sealed class UpdateServiceTests
         Assert.Contains("• Corrección de Firewall en Windows 11.", formatted);
         Assert.DoesNotContain("PCRemote-Setup.exe", formatted);
     }
+
+    [Fact]
+    public void FormatReleaseNotes_ShowsOnlyWindowsSection_AndExcludesAndroidSection()
+    {
+        var raw = """
+            ## PC Remote Hub v1.8.1
+
+            ### Novedades Windows (.exe)
+            - Corrección de cierre seguro en la ventana de actualización.
+            - Elevación UAC corregida para el instalador automático.
+
+            ### Novedades Android (.apk)
+            - Nuevo botón de lupa 3x y pantalla completa horizontal.
+
+            ### Archivos incluidos
+            - PCRemote-Setup.exe
+            - PCRemote-Product.apk
+            """;
+
+        var formatted = UpdateService.FormatReleaseNotes(raw);
+        Assert.Contains("• Corrección de cierre seguro en la ventana de actualización.", formatted);
+        Assert.Contains("• Elevación UAC corregida para el instalador automático.", formatted);
+        Assert.DoesNotContain("lupa 3x", formatted);
+        Assert.DoesNotContain("PCRemote-Product.apk", formatted);
+    }
 }

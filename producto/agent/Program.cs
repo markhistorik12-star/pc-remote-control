@@ -158,13 +158,18 @@ public static class Program
         System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2);
         System.Windows.Forms.Application.EnableVisualStyles();
         System.Windows.Forms.Application.SetCompatibleTextRenderingDefault(false);
+        System.Windows.Forms.Application.SetUnhandledExceptionMode(System.Windows.Forms.UnhandledExceptionMode.CatchException);
+        System.Windows.Forms.Application.ThreadException += (_, _) => { /* Prevent raw WinForms crash dialogs on teardown */ };
 
         using var trayContext = new TrayApplicationContext(
             configService,
             showEvent,
             cts.Token,
             showQrOnStart,
-            () => cts.Cancel());
+            () =>
+            {
+                try { cts.Cancel(); } catch (ObjectDisposedException) { }
+            });
 
         System.Windows.Forms.Application.Run(trayContext);
 

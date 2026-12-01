@@ -53,4 +53,24 @@ describe('Mobile Auto-Updater Service', () => {
       { kind: 'bullet', text: 'Parche de Wi-Fi.' },
     ]);
   });
+
+  it('extracts ONLY Android (.apk) notes and excludes Windows (.exe) notes when separated', () => {
+    const items = parseChangelogLines(`## PC Remote Hub v1.8.1
+
+### Novedades Windows (.exe)
+- Parche de elevación UAC en Windows.
+
+### Novedades Android (.apk)
+- **Lupa 3x:** precisión para botones pequeños.
+- Pantalla completa horizontal real.
+
+### Archivos incluidos
+- PCRemote-Setup.exe
+- PCRemote-Product.apk`);
+
+    expect(items).toEqual([
+      { kind: 'bullet', text: 'Lupa 3x: precisión para botones pequeños.' },
+      { kind: 'bullet', text: 'Pantalla completa horizontal real.' },
+    ]);
+  });
 });

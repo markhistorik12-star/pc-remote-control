@@ -1,6 +1,6 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 
-export const APP_VERSION = '1.8.0';
+export const APP_VERSION = '1.8.1';
 const REPO_OWNER = 'markhistorik12-star';
 const REPO_NAME = 'pc-remote-control';
 const CANONICAL_RELEASES_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
@@ -88,13 +88,30 @@ export function sanitizeGitHubReleasePageUrl(rawUrl: string | null | undefined):
   return isAllowedGitHubReleasePageUrl(rawUrl) ? rawUrl!.trim() : CANONICAL_RELEASES_URL;
 }
 
+type NotesSectionKind = 'general' | 'android' | 'windows';
+
+function classifyChangelogHeading(heading: string): NotesSectionKind {
+  const h = heading.trim().toLowerCase();
+  const isAndroid =
+    h.includes('android') || h.includes('.apk') || h.includes('apk') || h.includes('móvil') || h.includes('movil');
+  const isWindows =
+    h.includes('windows') || h.includes('.exe') || h.includes('agente') || h.includes('instalador');
+
+  if (isAndroid && !isWindows) return 'android';
+  if (isWindows && !isAndroid) return 'windows';
+  return 'general';
+}
+
 export function parseChangelogLines(rawMarkdown: string | null | undefined): ChangelogItem[] {
   if (!rawMarkdown || !rawMarkdown.trim()) {
-    return [{ kind: 'bullet', text: 'Mejoras generales de estabilidad y rendimiento.' }];
+    return [{ kind: 'bullet', text: 'Mejoras generales de estabilidad y rendimiento en Android.' }];
   }
 
   const lines = rawMarkdown.replace(/\r\n/g, '\n').split('\n');
-  const items: ChangelogItem[] = [];
+  const androidItems: ChangelogItem[] = [];
+  const generalItems: ChangelogItem[] = [];
+  let hasPlatformSections = false;
+  let currentSection: NotesSectionKind = 'general';
 
   for (const raw of lines) {
     const trimmed = raw.trim();
@@ -103,7 +120,17 @@ export function parseChangelogLines(rawMarkdown: string | null | undefined): Cha
     if (/^###\s+Archivos incluidos/i.test(trimmed)) break;
 
     if (trimmed.startsWith('### ') || trimmed.startsWith('## ')) {
-      items.push({ kind: 'heading', text: trimmed.replace(/^#+\s*/, '').trim() });
+      const headingText = trimmed.replace(/^#+\s*/, '').trim();
+      currentSection = classifyChangelogHeading(headingText);
+      if (currentSection === 'android' || currentSection === 'windows') {
+        hasPlatformSections = true;
+        continue;
+      }
+      generalItems.push({ kind: 'heading', text: headingText });
+      continue;
+    }
+
+    if (currentSection === 'windows') {
       continue;
     }
 
@@ -115,13 +142,23 @@ export function parseChangelogLines(rawMarkdown: string | null | undefined): Cha
       .trim();
 
     if (clean) {
-      items.push({ kind: 'bullet', text: clean });
+      if (currentSection === 'android') {
+        androidItems.push({ kind: 'bullet', text: clean });
+      } else {
+        generalItems.push({ kind: 'bullet', text: clean });
+      }
     }
   }
 
-  return items.length > 0
-    ? items
-    : [{ kind: 'bullet', text: 'Mejoras generales de estabilidad y rendimiento.' }];
+  const selected = hasPlatformSections
+    ? androidItems.length > 0
+      ? androidItems
+      : [{ kind: 'bullet' as const, text: 'Mejoras internas y compatibilidad en la app Android.' }]
+    : generalItems;
+
+  return selected.length > 0
+    ? selected
+    : [{ kind: 'bullet', text: 'Mejoras generales de estabilidad y rendimiento en Android.' }];
 }
 
 export async function checkAppUpdate(): Promise<AppUpdateInfo | null> {

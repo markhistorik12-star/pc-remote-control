@@ -38,7 +38,7 @@ describe('UpdateBanner & UpdateModal', () => {
     render(<UpdateModal isOpen info={sampleUpdate} onClose={vi.fn()} />);
 
     expect(screen.getByText('v1.7.0 → v1.8.0')).toBeTruthy();
-    expect(screen.getByText('Qué se implementó y parchó')).toBeTruthy();
+    expect(screen.getByText('Novedades para Android (.apk)')).toBeTruthy();
     expect(screen.getByText('Auto-actualización con un toque')).toBeTruthy();
     expect(screen.getByText('Parche de estabilidad en Escritorio en Vivo')).toBeTruthy();
     expect(screen.getByText('Descargar e instalar v1.8.0')).toBeTruthy();

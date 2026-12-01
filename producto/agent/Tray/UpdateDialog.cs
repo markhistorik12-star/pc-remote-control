@@ -158,7 +158,7 @@ public sealed class UpdateDialog : Form
         using (var sFont = new Font("Segoe UI", 8.8f))
         using (var sBrush = new SolidBrush(TextMuted))
         {
-            g.DrawString("Qué se implementó y parchó en esta versión:", sFont, sBrush, 28, 88);
+            g.DrawString("Qué se implementó y parchó en Windows (.exe):", sFont, sBrush, 28, 88);
         }
 
         // Changelog card container around _notesBox
@@ -174,7 +174,7 @@ public sealed class UpdateDialog : Form
         using (var hdrFont = new Font("Segoe UI Semibold", 7.6f, FontStyle.Bold))
         using (var hdrBrush = new SolidBrush(Color.FromArgb(113, 128, 150)))
         {
-            g.DrawString("NOVEDADES Y CORRECCIONES", hdrFont, hdrBrush, cardRect.X + 14, cardRect.Y + 12);
+            g.DrawString("NOVEDADES WINDOWS (.EXE)", hdrFont, hdrBrush, cardRect.X + 14, cardRect.Y + 12);
         }
 
         // Status line & progress bar

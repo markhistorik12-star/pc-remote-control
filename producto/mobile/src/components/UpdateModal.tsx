@@ -143,7 +143,7 @@ export default function UpdateModal({ isOpen, info, onClose, onNotify }: UpdateM
         {/* Changelog body */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3">
           <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
-            Qué se implementó y parchó
+            Novedades para Android (.apk)
           </p>
           <div className="p-3.5 rounded-2xl bg-background/60 border border-border space-y-2">
             {info.changelog.map((item, idx) =>

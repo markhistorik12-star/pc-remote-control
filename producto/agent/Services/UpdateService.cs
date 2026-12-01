@@ -18,7 +18,7 @@ public sealed record UpdateInfo(
 
 public static class UpdateService
 {
-    public const string CurrentVersion = "1.8.0";
+    public const string CurrentVersion = "1.8.1";
     public const string RepoOwner = "markhistorik12-star";
     public const string RepoName = "pc-remote-control";
     public const long MaxInstallerBytes = 300L * 1024 * 1024; // 300 MB hard cap
@@ -100,13 +100,29 @@ public static class UpdateService
     public static string SanitizeReleasePageUrl(string? candidate) =>
         IsAllowedReleasePageUrl(candidate) ? candidate!.Trim() : CanonicalReleasesUrl;
 
+    private enum NotesSectionKind { General, WindowsOnly, AndroidOnly }
+
+    private static NotesSectionKind ClassifyHeading(string heading)
+    {
+        var h = heading.Trim().ToLowerInvariant();
+        bool isAndroid = h.Contains("android") || h.Contains(".apk") || h.Contains("apk") || h.Contains("móvil") || h.Contains("movil");
+        bool isWindows = h.Contains("windows") || h.Contains(".exe") || h.Contains("agente") || h.Contains("instalador");
+
+        if (isAndroid && !isWindows) return NotesSectionKind.AndroidOnly;
+        if (isWindows && !isAndroid) return NotesSectionKind.WindowsOnly;
+        return NotesSectionKind.General;
+    }
+
     public static string FormatReleaseNotes(string? rawMarkdown)
     {
         if (string.IsNullOrWhiteSpace(rawMarkdown))
-            return "• Mejoras generales de estabilidad y rendimiento.";
+            return "• Mejoras generales de estabilidad y rendimiento en Windows.";
 
         var lines = rawMarkdown.Replace("\r\n", "\n").Split('\n');
-        var formatted = new List<string>();
+        var windowsLines = new List<string>();
+        var generalLines = new List<string>();
+        bool hasPlatformSections = false;
+        var currentSection = NotesSectionKind.General;
 
         foreach (var raw in lines)
         {
@@ -118,8 +134,20 @@ public static class UpdateService
             if (line.StartsWith("### ") || line.StartsWith("## "))
             {
                 var heading = line.TrimStart('#', ' ');
-                if (formatted.Count > 0) formatted.Add("");
-                formatted.Add(heading.ToUpperInvariant());
+                currentSection = ClassifyHeading(heading);
+                if (currentSection is NotesSectionKind.WindowsOnly or NotesSectionKind.AndroidOnly)
+                {
+                    hasPlatformSections = true;
+                    continue;
+                }
+
+                if (generalLines.Count > 0) generalLines.Add("");
+                generalLines.Add(heading.ToUpperInvariant());
+                continue;
+            }
+
+            if (currentSection == NotesSectionKind.AndroidOnly)
+            {
                 continue;
             }
 
@@ -132,12 +160,23 @@ public static class UpdateService
                 clean = "• " + clean[2..].Trim();
             }
 
-            formatted.Add(clean);
+            if (currentSection == NotesSectionKind.WindowsOnly)
+            {
+                windowsLines.Add(clean);
+            }
+            else
+            {
+                generalLines.Add(clean);
+            }
         }
 
-        return formatted.Count > 0
-            ? string.Join(Environment.NewLine, formatted)
-            : "• Mejoras generales de estabilidad y rendimiento.";
+        var selected = hasPlatformSections
+            ? (windowsLines.Count > 0 ? windowsLines : ["• Mejoras internas y compatibilidad en el agente de Windows."])
+            : generalLines;
+
+        return selected.Count > 0
+            ? string.Join(Environment.NewLine, selected)
+            : "• Mejoras generales de estabilidad y rendimiento en Windows.";
     }
 
     public static async Task<UpdateInfo?> CheckForUpdateAsync(CancellationToken ct = default)
@@ -320,12 +359,13 @@ public static class UpdateService
 
             progress?.Report(100);
 
+            // UseShellExecute = true is required by Windows to elevate a requireAdministrator installer via UAC
             var psi = new ProcessStartInfo
             {
                 FileName = tempInstaller,
-                UseShellExecute = false
+                Arguments = "--update",
+                UseShellExecute = true
             };
-            psi.ArgumentList.Add("--update");
             Process.Start(psi);
 
             return (true, "Actualización descargada. Instalando y reiniciando...");
