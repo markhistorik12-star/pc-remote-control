@@ -247,8 +247,16 @@ public class TrayApplicationContext : ApplicationContext
     private void ExitCleanly()
     {
         _notifyIcon.Visible = false;
-        _updateDialog?.Close();
-        _pairingForm?.Close();
+        if (_updateDialog is { IsDisposed: false } updateDlg)
+        {
+            _updateDialog = null;
+            updateDlg.Close();
+        }
+        if (_pairingForm is { IsDisposed: false } pairingDlg)
+        {
+            _pairingForm = null;
+            pairingDlg.Close();
+        }
         _onShutdownRequested();
         ExitThread();
     }

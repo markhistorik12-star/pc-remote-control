@@ -81,9 +81,12 @@ public sealed class UpdateDialog : Form
         {
             if (_downloading)
             {
-                _cts?.Cancel();
+                try { _cts?.Cancel(); } catch (ObjectDisposedException) { }
             }
-            Close();
+            if (!IsDisposed && !Disposing)
+            {
+                Close();
+            }
         };
 
         Controls.AddRange([_notesBox, _updateBtn, _laterBtn]);
@@ -228,15 +231,20 @@ public sealed class UpdateDialog : Form
         _laterBtn.Text = "Cancelar";
         Invalidate();
 
-        _cts = new CancellationTokenSource();
+        Interlocked.Exchange(ref _cts, null)?.Dispose();
+        var cts = new CancellationTokenSource();
+        _cts = cts;
         var reporter = new Progress<int>(pct =>
         {
+            if (IsDisposed || Disposing) return;
             _progress = pct;
             _statusText = pct < 100 ? $"Descargando PCRemote-Setup.exe..." : "Iniciando instalador...";
             Invalidate();
         });
 
-        var (ok, msg) = await UpdateService.DownloadAndLaunchInstallerAsync(_info, reporter, _cts.Token);
+        var (ok, msg) = await UpdateService.DownloadAndLaunchInstallerAsync(_info, reporter, cts.Token);
+        if (IsDisposed || Disposing) return;
+
         if (ok)
         {
             _updateBtn.UseSuccessTone = true;
@@ -244,8 +252,12 @@ public sealed class UpdateDialog : Form
             _statusText = msg;
             Invalidate();
             await Task.Delay(700);
+            if (IsDisposed || Disposing) return;
             _onWillRestart();
-            Close();
+            if (!IsDisposed && !Disposing)
+            {
+                Close();
+            }
         }
         else
         {
@@ -262,8 +274,12 @@ public sealed class UpdateDialog : Form
     {
         if (disposing)
         {
-            _cts?.Cancel();
-            _cts?.Dispose();
+            var cts = Interlocked.Exchange(ref _cts, null);
+            if (cts != null)
+            {
+                try { cts.Cancel(); } catch (ObjectDisposedException) { }
+                cts.Dispose();
+            }
         }
         base.Dispose(disposing);
     }
