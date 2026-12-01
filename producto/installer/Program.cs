@@ -300,8 +300,37 @@ internal static class Program
     }
 }
 
+/// <summary>Escala uniforme por DPI: el diseño se define en píxeles lógicos (96 DPI).</summary>
+internal static class UiScale
+{
+    public static readonly float S = Detect();
+
+    private static float Detect()
+    {
+        try
+        {
+            using var g = Graphics.FromHwnd(IntPtr.Zero);
+            var f = g.DpiX / 96f;
+            return f < 1f ? 1f : f;
+        }
+        catch { return 1f; }
+    }
+
+    public static int P(int v) => (int)Math.Round(v * S);
+    public static Rectangle R(int x, int y, int w, int h) => new(P(x), P(y), P(w), P(h));
+    public static Size Sz(int w, int h) => new(P(w), P(h));
+    public static Font Font(string name, float pt, FontStyle style = FontStyle.Regular)
+        => new(name, pt * 96f / 72f, style, GraphicsUnit.Pixel);
+    public static void Apply(Graphics g) => g.ScaleTransform(S, S);
+}
+
 internal sealed class InstallerForm : Form
 {
+    private const int FormW = 540;
+    private const int FormH = 528;
+    private const int Pad = 32;
+    private const int ContentW = FormW - Pad * 2; // 476
+
     private readonly Icon? _exeIcon;
     private readonly Bitmap? _brandBitmap;
     private readonly ToggleOptionRow _firewallToggle;
@@ -347,31 +376,30 @@ internal sealed class InstallerForm : Form
         MaximizeBox = false;
         MinimizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(516, 496);
+        ClientSize = UiScale.Sz(FormW, FormH);
         BackColor = BgCanvas;
         ForeColor = TextPrimary;
-        Font = new Font("Segoe UI", 9.5f);
 
         _firewallToggle = new ToggleOptionRow(
             "Configurar Firewall automáticamente",
-            "Permite la conexión Wi-Fi local segura en el puerto TCP 5050",
+            "Permite la conexión Wi-Fi local (puerto TCP 5050)",
             defaultChecked: true)
         {
-            Bounds = new Rectangle(28, 256, 460, 56)
+            Bounds = UiScale.R(Pad, 262, ContentW, 62)
         };
 
         _autoStartToggle = new ToggleOptionRow(
             "Iniciar automáticamente con Windows",
-            "Se ejecuta en segundo plano junto al reloj al encender el PC",
+            "Se ejecuta en segundo plano al encender el PC",
             defaultChecked: true)
         {
-            Bounds = new Rectangle(28, 322, 460, 56)
+            Bounds = UiScale.R(Pad, 334, ContentW, 62)
         };
 
         _installBtn = new PrimaryActionButton
         {
-            Text = "Instalar y Mostrar Código QR",
-            Bounds = new Rectangle(28, 424, 460, 48)
+            Text = "Instalar y mostrar código QR",
+            Bounds = UiScale.R(Pad, 448, ContentW, 48)
         };
         _installBtn.Click += OnInstallClick;
 
@@ -391,11 +419,15 @@ internal sealed class InstallerForm : Form
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        UiScale.Apply(g);
 
-        // Subtle radial ambient glow
+        using var nowrap = new StringFormat { FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
+        using var tight = new StringFormat(StringFormat.GenericTypographic) { FormatFlags = StringFormatFlags.NoWrap };
+
+        // Brillo ambiental
         using (var glowPath = new GraphicsPath())
         {
-            glowPath.AddEllipse(-60, -110, 440, 260);
+            glowPath.AddEllipse(-60, -110, 460, 270);
             using var pgb = new PathGradientBrush(glowPath)
             {
                 CenterColor = Color.FromArgb(38, 59, 130, 246),
@@ -404,44 +436,53 @@ internal sealed class InstallerForm : Form
             g.FillPath(pgb, glowPath);
         }
 
+        // Encabezado
         if (_brandBitmap != null)
         {
-            g.DrawImage(_brandBitmap, new Rectangle(28, 22, 48, 48));
+            g.DrawImage(_brandBitmap, new Rectangle(Pad, 24, 48, 48));
         }
 
-        using (var titleFont = new Font("Segoe UI Semibold", 15.5f, FontStyle.Bold))
+        int textX = Pad + 48 + 14; // 94
+        using (var titleFont = UiScale.Font("Segoe UI Semibold", 15.5f, FontStyle.Bold))
         using (var whiteBrush = new SolidBrush(TextPrimary))
         {
             var title = "PC Remote Hub";
-            g.DrawString(title, titleFont, whiteBrush, 88, 19);
-            var titleSz = g.MeasureString(title, titleFont);
+            g.DrawString(title, titleFont, whiteBrush, textX, 22, tight);
+            var titleW = g.MeasureString(title, titleFont, PointF.Empty, tight).Width;
 
-            // Dynamic version badge placed safely after title
-            var verRect = new Rectangle(88 + (int)titleSz.Width + 8, 24, 46, 22);
+            using var verFont = UiScale.Font("Segoe UI Semibold", 8.2f, FontStyle.Bold);
+            var verLabel = "v1.8.0";
+            var verTextW = g.MeasureString(verLabel, verFont, PointF.Empty, tight).Width;
+            var verRect = new Rectangle(textX + (int)Math.Ceiling(titleW) + 10, 28, (int)Math.Ceiling(verTextW) + 18, 22);
             using var verPath = Program.RoundedRect(verRect, 11);
             using var verFill = new SolidBrush(Color.FromArgb(30, 56, 189, 248));
             using var verBorder = new Pen(Color.FromArgb(75, 56, 189, 248), 1f);
-            using var verFont = new Font("Segoe UI Semibold", 8f, FontStyle.Bold);
             using var verText = new SolidBrush(Color.FromArgb(125, 211, 252));
             g.FillPath(verFill, verPath);
             g.DrawPath(verBorder, verPath);
-            var sfCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-            g.DrawString("v1.7", verFont, verText, verRect, sfCenter);
+            using var sfCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
+            g.DrawString(verLabel, verFont, verText, verRect, sfCenter);
         }
 
-        using (var subFont = new Font("Segoe UI", 8.8f))
+        using (var subFont = UiScale.Font("Segoe UI", 8.8f))
         using (var subBrush = new SolidBrush(TextMuted))
         {
-            g.DrawString("Controla escritorio, archivos, apps y navegadores desde Android", subFont, subBrush, 89, 50);
+            g.DrawString("Controla tu PC desde el móvil Android", subFont, subBrush,
+                new RectangleF(textX, 54, FormW - textX - Pad, 20), nowrap);
         }
 
-        // 2x2 Bento Feature Grid
+        using (var sepPen = new Pen(Color.FromArgb(30, 32, 42), 1f))
+        {
+            g.DrawLine(sepPen, Pad, 92, FormW - Pad, 92);
+        }
+
+        // Cuadrícula 2x2 de características
         var features = new (string Title, string Desc)[]
         {
-            ("Escritorio en Vivo", "Pantalla, ratón, teclado y zoom"),
-            ("Archivos PC ↔ Móvil", "Envío directo y puente PC a PC"),
-            ("Control Navegadores", "Búsqueda, pestañas e incógnito"),
-            ("Ultra Ligero (~7 MB)", "Consumo mínimo en segundo plano")
+            ("Escritorio en vivo", "Pantalla, ratón, teclado y zoom"),
+            ("Archivos PC ↔ móvil", "Envío directo y puente PC a PC"),
+            ("Control de navegadores", "Búsqueda, pestañas e incógnito"),
+            ("Ultra ligero (~7 MB)", "Poco consumo en segundo plano")
         };
 
         Color[] dotColors =
@@ -452,15 +493,13 @@ internal sealed class InstallerForm : Form
             Color.FromArgb(245, 158, 11)
         ];
 
-        int cardW = 224;
-        int cardH = 66;
-        int gapX = 12;
-        int gapY = 12;
-        int startX = 28;
-        int startY = 92;
+        const int gap = 12;
+        int cardW = (ContentW - gap) / 2; // 232
+        const int cardH = 72;
+        const int startY = 112;
 
-        using var fTitleFont = new Font("Segoe UI Semibold", 9.2f, FontStyle.Bold);
-        using var fDescFont = new Font("Segoe UI", 8f);
+        using var fTitleFont = UiScale.Font("Segoe UI Semibold", 9.4f, FontStyle.Bold);
+        using var fDescFont = UiScale.Font("Segoe UI", 8.3f);
         using var fTitleBrush = new SolidBrush(TextPrimary);
         using var fDescBrush = new SolidBrush(TextMuted);
 
@@ -468,7 +507,7 @@ internal sealed class InstallerForm : Form
         {
             int col = i % 2;
             int row = i / 2;
-            var cardRect = new Rectangle(startX + col * (cardW + gapX), startY + row * (cardH + gapY), cardW, cardH);
+            var cardRect = new Rectangle(Pad + col * (cardW + gap), startY + row * (cardH + gap), cardW, cardH);
 
             using var cPath = Program.RoundedRect(cardRect, 13);
             using var cFill = new SolidBrush(BgCard);
@@ -477,35 +516,39 @@ internal sealed class InstallerForm : Form
             g.DrawPath(cBorder, cPath);
 
             using var dotBrush = new SolidBrush(dotColors[i]);
-            g.FillEllipse(dotBrush, cardRect.X + 14, cardRect.Y + 17, 8, 8);
+            g.FillEllipse(dotBrush, cardRect.X + 16, cardRect.Y + 19, 8, 8);
 
-            g.DrawString(features[i].Title, fTitleFont, fTitleBrush, cardRect.X + 29, cardRect.Y + 12);
-            g.DrawString(features[i].Desc, fDescFont, fDescBrush, cardRect.X + 14, cardRect.Y + 37);
+            g.DrawString(features[i].Title, fTitleFont, fTitleBrush,
+                new RectangleF(cardRect.X + 32, cardRect.Y + 13, cardRect.Width - 44, 20), nowrap);
+            g.DrawString(features[i].Desc, fDescFont, fDescBrush,
+                new RectangleF(cardRect.X + 16, cardRect.Y + 42, cardRect.Width - 28, 18), nowrap);
         }
 
-        // Status text & rounded pill progress bar
-        using (var statusFont = new Font("Segoe UI", 8.5f))
+        // Estado + barra de progreso
+        const int statusY = 414;
+        using (var statusFont = UiScale.Font("Segoe UI", 8.8f))
         using (var statusBrush = new SolidBrush(_installing ? Color.FromArgb(56, 189, 248) : Color.FromArgb(113, 128, 150)))
         {
-            g.DrawString(_statusText, statusFont, statusBrush, 30, 392);
+            float statusW = _installing ? ContentW - 50 : ContentW;
+            g.DrawString(_statusText, statusFont, statusBrush, new RectangleF(Pad, statusY - 2, statusW, 18), nowrap);
         }
 
         if (_installing)
         {
-            using var pctFont = new Font("Consolas", 8.5f, FontStyle.Bold);
+            using var pctFont = UiScale.Font("Consolas", 8.8f, FontStyle.Bold);
             using var pctBrush = new SolidBrush(Color.FromArgb(125, 211, 252));
-            var sfRight = new StringFormat { Alignment = StringAlignment.Far };
-            g.DrawString($"{_progress}%", pctFont, pctBrush, new RectangleF(30, 392, 456, 16), sfRight);
+            using var sfRight = new StringFormat { Alignment = StringAlignment.Far, FormatFlags = StringFormatFlags.NoWrap };
+            g.DrawString($"{_progress}%", pctFont, pctBrush, new RectangleF(Pad, statusY - 2, ContentW, 18), sfRight);
 
-            var barBg = new Rectangle(28, 411, 460, 6);
+            var barBg = new Rectangle(Pad, statusY + 20, ContentW, 6);
             using var bgPath = Program.RoundedRect(barBg, 3);
             using var bgBrush = new SolidBrush(Color.FromArgb(30, 33, 44));
             g.FillPath(bgBrush, bgPath);
 
-            int fillW = (int)(460 * (_progress / 100.0));
+            int fillW = (int)(ContentW * (_progress / 100.0));
             if (fillW > 8)
             {
-                var barFg = new Rectangle(28, 411, fillW, 6);
+                var barFg = new Rectangle(Pad, statusY + 20, fillW, 6);
                 using var fgPath = Program.RoundedRect(barFg, 3);
                 using var fgBrush = new LinearGradientBrush(barFg, Color.FromArgb(37, 99, 235), Color.FromArgb(16, 185, 129), 0f);
                 g.FillPath(fgBrush, fgPath);
@@ -607,8 +650,12 @@ internal sealed class ToggleOptionRow : Control
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        UiScale.Apply(g);
 
-        var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+        int w = (int)(Width / UiScale.S);
+        int h = (int)(Height / UiScale.S);
+
+        var rect = new Rectangle(0, 0, w - 1, h - 1);
         using var path = Program.RoundedRect(rect, 13);
         var bg = _hovered && Enabled ? Color.FromArgb(26, 28, 36) : Color.FromArgb(18, 19, 24);
         var borderCol = Checked ? Color.FromArgb(72, 56, 189, 248) : Color.FromArgb(39, 41, 53);
@@ -620,26 +667,29 @@ internal sealed class ToggleOptionRow : Control
             g.DrawPath(pen, path);
         }
 
-        using (var titleFont = new Font("Segoe UI Semibold", 9.3f, FontStyle.Bold))
-        using (var subFont = new Font("Segoe UI", 8f))
+        // Interruptor a la derecha
+        var pillRect = new Rectangle(w - 62, (h - 26) / 2, 46, 26);
+        float textW = pillRect.X - 16 - 12;
+
+        using (var titleFont = UiScale.Font("Segoe UI Semibold", 9.5f, FontStyle.Bold))
+        using (var subFont = UiScale.Font("Segoe UI", 8.3f))
         using (var titleBrush = new SolidBrush(Color.FromArgb(248, 250, 252)))
         using (var subBrush = new SolidBrush(Color.FromArgb(148, 163, 184)))
+        using (var nowrap = new StringFormat { FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter })
         {
-            g.DrawString(_title, titleFont, titleBrush, 16, 10);
-            g.DrawString(_subtitle, subFont, subBrush, 16, 31);
+            g.DrawString(_title, titleFont, titleBrush, new RectangleF(16, 11, textW, 20), nowrap);
+            g.DrawString(_subtitle, subFont, subBrush, new RectangleF(16, 34, textW, 18), nowrap);
         }
 
-        // Pill toggle switch on right
-        var pillRect = new Rectangle(Width - 58, (Height - 24) / 2, 42, 24);
-        using var pillPath = Program.RoundedRect(pillRect, 12);
+        using var pillPath = Program.RoundedRect(pillRect, 13);
         using (var pillBrush = new SolidBrush(Checked ? Color.FromArgb(14, 165, 233) : Color.FromArgb(51, 55, 70)))
         {
             g.FillPath(pillBrush, pillPath);
         }
 
-        int knobX = Checked ? pillRect.Right - 21 : pillRect.X + 3;
+        int knobX = Checked ? pillRect.Right - 23 : pillRect.X + 3;
         using var knobBrush = new SolidBrush(Color.White);
-        g.FillEllipse(knobBrush, knobX, pillRect.Y + 3, 18, 18);
+        g.FillEllipse(knobBrush, knobX, pillRect.Y + 3, 20, 20);
     }
 }
 
@@ -659,7 +709,7 @@ internal sealed class PrimaryActionButton : Control
             true);
         BackColor = Color.Transparent;
         Cursor = Cursors.Hand;
-        Font = new Font("Segoe UI Semibold", 10.2f, FontStyle.Bold);
+        Font = UiScale.Font("Segoe UI Semibold", 10.4f, FontStyle.Bold);
     }
 
     protected override void OnMouseEnter(EventArgs e) { _hovered = true; Invalidate(); base.OnMouseEnter(e); }
@@ -672,8 +722,11 @@ internal sealed class PrimaryActionButton : Control
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        UiScale.Apply(g);
 
-        var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+        float lw = Width / UiScale.S;
+        float lh = Height / UiScale.S;
+        var rect = new Rectangle(0, 0, (int)lw - 1, (int)lh - 1);
         using var path = Program.RoundedRect(rect, 12);
 
         if (UseSuccess)
@@ -689,8 +742,14 @@ internal sealed class PrimaryActionButton : Control
             g.FillPath(brush, path);
         }
 
-        var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+        using var sf = new StringFormat
+        {
+            Alignment = StringAlignment.Center,
+            LineAlignment = StringAlignment.Center,
+            Trimming = StringTrimming.EllipsisCharacter,
+            FormatFlags = StringFormatFlags.NoWrap
+        };
         using var textBrush = new SolidBrush(Color.White);
-        g.DrawString(Text, Font, textBrush, new RectangleF(0, 0, Width, Height), sf);
+        g.DrawString(Text, Font, textBrush, new RectangleF(8, 0, lw - 16, lh), sf);
     }
 }

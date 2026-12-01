@@ -387,6 +387,23 @@ public sealed class SecurityAndServicesTests : IDisposable
         Assert.Equal(expectedFlag, UniversalBrowserService.GetIncognitoFlag(procName));
     }
 
+    [Fact]
+    public void RemoteDesktopService_Supports30FpsAndDetectsIdenticalFrames()
+    {
+        Assert.Equal(30, RemoteDesktopService.ClampFps(30));
+        Assert.Equal(30, RemoteDesktopService.ClampFps(60));
+        Assert.Equal(4, RemoteDesktopService.ClampFps(1));
+        Assert.Equal(16, RemoteDesktopService.ClampFps(16));
+
+        var frameA = new byte[] { 10, 20, 30, 40, 50, 60 };
+        var frameASame = new byte[] { 10, 20, 30, 40, 50, 60 };
+        var frameChanged = new byte[] { 10, 20, 30, 41, 50, 60 };
+
+        Assert.True(RemoteDesktopService.AreFramesIdentical(frameA, frameASame));
+        Assert.False(RemoteDesktopService.AreFramesIdentical(frameA, frameChanged));
+        Assert.False(RemoteDesktopService.AreFramesIdentical(ReadOnlySpan<byte>.Empty, frameA));
+    }
+
     private static DefaultHttpContext CreateHttpContext(
         string method,
         string path,

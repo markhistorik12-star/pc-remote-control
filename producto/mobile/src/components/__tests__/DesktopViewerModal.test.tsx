@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, cleanup, act } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import DesktopViewerModal from '../DesktopViewerModal';
 
@@ -55,11 +55,13 @@ describe('DesktopViewerModal (Interactive Remote Desktop)', () => {
   });
 
   afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
     globalThis.WebSocket = originalWs;
     globalThis.fetch = originalFetch;
   });
 
-  it('connects over WebSocket, sends keyboard text/shortcuts, switches modes, and cleans up on close', async () => {
+  it('connects at 30 FPS on canvas, cycles presets, toggles immersive fullscreen, and cleans up on close', async () => {
     const onClose = vi.fn();
     const { unmount } = render(
       <DesktopViewerModal
@@ -75,6 +77,11 @@ describe('DesktopViewerModal (Interactive Remote Desktop)', () => {
     expect(MockWebSocket.instances).toHaveLength(1);
     const ws = MockWebSocket.instances[0];
     expect(ws.url).toContain('ws://192.168.0.10:5050/api/desktop/ws?token=ABC234');
+    expect(ws.url).toContain('fps=30');
+
+    // Renders on accelerated <canvas>
+    const canvas = screen.getByLabelText('Pantalla del PC');
+    expect(canvas.tagName.toLowerCase()).toBe('canvas');
 
     await waitFor(() => {
       expect(screen.getByLabelText('Cambiar monitor')).toBeTruthy();
@@ -89,15 +96,95 @@ describe('DesktopViewerModal (Interactive Remote Desktop)', () => {
     const input = screen.getByPlaceholderText('Escribe texto o contraseña para enviar al PC...');
     fireEvent.change(input, { target: { value: 'Hola Mundo!' } });
     fireEvent.click(screen.getByText('Enviar'));
-
     expect(ws.sentMessages.some((m) => m.includes('"type":"text"') && m.includes('Hola Mundo!'))).toBe(true);
 
-    // Switch quality preset to 1080p -> pushes live config message
-    fireEvent.click(screen.getByText('720p'));
+    // Cycle presets: 30 FPS -> 720p -> 1080p
+    const qualityBtn = screen.getByLabelText('Cambiar calidad y FPS');
+    expect(qualityBtn.textContent).toBe('30 FPS');
+    fireEvent.click(qualityBtn);
+    expect(qualityBtn.textContent).toBe('720p');
+    fireEvent.click(qualityBtn);
+    expect(qualityBtn.textContent).toBe('1080p');
     expect(ws.sentMessages.some((m) => m.includes('"maxWidth":1920'))).toBe(true);
+
+    // Enter immersive horizontal fullscreen -> hides bars and displays floating menu button
+    fireEvent.click(screen.getByLabelText('Pantalla completa horizontal'));
+    expect(screen.queryByText('Escritorio')).toBeNull();
+    const floatingMenu = screen.getByLabelText('Mostrar herramientas');
+    expect(floatingMenu).toBeTruthy();
+
+    // Open overlay HUD from floating button and exit fullscreen
+    fireEvent.click(floatingMenu);
+    expect(screen.getByText('Escritorio')).toBeTruthy();
+    fireEvent.click(screen.getByLabelText('Salir de pantalla completa'));
+    expect(screen.queryByLabelText('Mostrar herramientas')).toBeNull();
 
     // Unmount closes the WebSocket cleanly so PC returns to 0% CPU
     unmount();
     expect(ws.closed).toBe(true);
+  });
+
+  it('activates 3x precision magnifier on hold+drag in direct mode and clicks accurately on release', async () => {
+    vi.useFakeTimers();
+    render(
+      <DesktopViewerModal
+        isOpen={true}
+        onClose={vi.fn()}
+        ip="192.168.0.10"
+        port={5050}
+        token="ABC234"
+        pcName="PC Escritorio"
+      />
+    );
+
+    const ws = MockWebSocket.instances[0];
+    const canvas = screen.getByLabelText('Pantalla del PC') as HTMLCanvasElement;
+    const stage = canvas.parentElement as HTMLDivElement;
+
+    // Mock bounding boxes so normalized coordinates compute cleanly in jsdom
+    vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 400,
+      height: 225,
+      right: 400,
+      bottom: 225,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(stage, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 400,
+      height: 300,
+      right: 400,
+      bottom: 300,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // Hold finger on stage for 240ms -> opens 3x Precision Magnifier
+    fireEvent.pointerDown(stage, { pointerId: 1, clientX: 200, clientY: 150 });
+    act(() => {
+      vi.advanceTimersByTime(240);
+    });
+
+    expect(screen.getByTestId('precision-magnifier')).toBeTruthy();
+
+    // Slide finger toward top-right (e.g. aiming for a window close 'X')
+    act(() => {
+      vi.advanceTimersByTime(50);
+    });
+    fireEvent.pointerMove(stage, { pointerId: 1, clientX: 380, clientY: 20 });
+    expect(ws.sentMessages.some((m) => m.includes('"type":"move"'))).toBe(true);
+
+    // Release finger -> sends exact click at (0.95, ~0.089) and hides magnifier
+    fireEvent.pointerUp(stage, { pointerId: 1, clientX: 380, clientY: 20 });
+    expect(screen.queryByTestId('precision-magnifier')).toBeNull();
+    expect(
+      ws.sentMessages.some((m) => m.includes('"type":"click"') && m.includes('"button":"left"') && m.includes('0.95'))
+    ).toBe(true);
   });
 });

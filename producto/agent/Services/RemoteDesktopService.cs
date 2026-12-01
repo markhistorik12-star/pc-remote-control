@@ -259,6 +259,11 @@ public sealed class RemoteDesktopService
         return (targetX, targetY);
     }
 
+    public static int ClampFps(int fps) => Math.Clamp(fps, 4, 30);
+
+    public static bool AreFramesIdentical(ReadOnlySpan<byte> previous, ReadOnlySpan<byte> current) =>
+        previous.Length > 0 && previous.SequenceEqual(current);
+
     public static bool IsAllowedSpecialKey(string? key)
     {
         if (string.IsNullOrWhiteSpace(key)) return false;
@@ -355,7 +360,8 @@ public sealed class RemoteDesktopService
         int monitorIdx = Math.Max(0, initialMonitor);
         int quality = Math.Clamp(initialQuality, 25, 90);
         int maxWidth = Math.Clamp(initialMaxWidth, 480, 1920);
-        int fps = Math.Clamp(initialFps, 4, 24);
+        int fps = ClampFps(initialFps);
+        int forceKeyframe = 1;
 
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(appStoppingToken);
         var ct = linkedCts.Token;
@@ -396,7 +402,8 @@ public sealed class RemoteDesktopService
                                     Volatile.Write(ref monitorIdx, Math.Max(0, cmd.MonitorIndex));
                                     if (cmd.Quality.HasValue) Volatile.Write(ref quality, Math.Clamp(cmd.Quality.Value, 25, 90));
                                     if (cmd.MaxWidth.HasValue) Volatile.Write(ref maxWidth, Math.Clamp(cmd.MaxWidth.Value, 480, 1920));
-                                    if (cmd.Fps.HasValue) Volatile.Write(ref fps, Math.Clamp(cmd.Fps.Value, 4, 24));
+                                    if (cmd.Fps.HasValue) Volatile.Write(ref fps, ClampFps(cmd.Fps.Value));
+                                    Interlocked.Exchange(ref forceKeyframe, 1);
                                 }
                                 else
                                 {
@@ -415,6 +422,7 @@ public sealed class RemoteDesktopService
 
             using var session = new DesktopCaptureSession();
             var sw = new System.Diagnostics.Stopwatch();
+            var lastSentSw = System.Diagnostics.Stopwatch.StartNew();
 
             while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
             {
@@ -424,15 +432,17 @@ public sealed class RemoteDesktopService
                 var currentMon = monitors[Math.Clamp(Volatile.Read(ref monitorIdx), 0, monitors.Count - 1)];
                 var currentQuality = Volatile.Read(ref quality);
                 var currentMaxW = Volatile.Read(ref maxWidth);
+                bool mustSend = Interlocked.Exchange(ref forceKeyframe, 0) == 1 || lastSentSw.ElapsedMilliseconds >= 3000;
 
-                if (session.TryCaptureJpeg(currentMon, currentMaxW, currentQuality, out var jpegSegment))
+                if (session.TryCaptureJpeg(currentMon, currentMaxW, currentQuality, mustSend, out var jpegSegment))
                 {
                     await ws.SendAsync(jpegSegment, WebSocketMessageType.Binary, endOfMessage: true, ct);
+                    lastSentSw.Restart();
                 }
 
                 var targetIntervalMs = 1000 / Math.Max(4, Volatile.Read(ref fps));
                 var remainingMs = targetIntervalMs - (int)sw.ElapsedMilliseconds;
-                if (remainingMs > 5)
+                if (remainingMs > 1)
                 {
                     await Task.Delay(remainingMs, ct);
                 }
@@ -644,8 +654,14 @@ public sealed class RemoteDesktopService
         private EncoderParameters? _encoderParams;
         private long _lastQuality = -1;
         private readonly MemoryStream _jpegBuffer = new(131072);
+        private byte[]? _currFrameBytes;
+        private byte[]? _prevFrameBytes;
+        private int _prevW;
+        private int _prevH;
+        private int _prevQuality = -1;
+        private bool _hasPrevFrame;
 
-        public bool TryCaptureJpeg(MonitorInfoDto mon, int maxWidth, int quality, out ArraySegment<byte> jpegSegment)
+        public bool TryCaptureJpeg(MonitorInfoDto mon, int maxWidth, int quality, bool forceKeyframe, out ArraySegment<byte> jpegSegment)
         {
             jpegSegment = default;
             try
@@ -657,6 +673,7 @@ public sealed class RemoteDesktopService
                 {
                     _sourceBmp?.Dispose();
                     _sourceBmp = new Bitmap(srcW, srcH, PixelFormat.Format24bppRgb);
+                    _hasPrevFrame = false;
                 }
 
                 using (var g = Graphics.FromImage(_sourceBmp))
@@ -674,6 +691,7 @@ public sealed class RemoteDesktopService
                     {
                         _scaledBmp?.Dispose();
                         _scaledBmp = new Bitmap(outW, outH, PixelFormat.Format24bppRgb);
+                        _hasPrevFrame = false;
                     }
 
                     using (var sg = Graphics.FromImage(_scaledBmp))
@@ -684,6 +702,12 @@ public sealed class RemoteDesktopService
                         sg.DrawImage(_sourceBmp, 0, 0, outW, outH);
                     }
                     bmpToEncode = _scaledBmp;
+                }
+
+                // Smart power-saving frame-diff check: skip JPEG compression & WS send if pixels are identical
+                if (IsSameAsPreviousFrame(bmpToEncode, quality, forceKeyframe))
+                {
+                    return false;
                 }
 
                 _jpegBuffer.Position = 0;
@@ -710,6 +734,47 @@ public sealed class RemoteDesktopService
             catch
             {
                 return false;
+            }
+        }
+
+        private bool IsSameAsPreviousFrame(Bitmap bmp, int quality, bool forceKeyframe)
+        {
+            var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+            var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                int byteLen = Math.Abs(data.Stride) * data.Height;
+                if (_currFrameBytes == null || _currFrameBytes.Length != byteLen)
+                {
+                    _currFrameBytes = new byte[byteLen];
+                    _prevFrameBytes = new byte[byteLen];
+                    _hasPrevFrame = false;
+                }
+
+                Marshal.Copy(data.Scan0, _currFrameBytes, 0, byteLen);
+
+                if (!forceKeyframe &&
+                    _hasPrevFrame &&
+                    _prevW == bmp.Width &&
+                    _prevH == bmp.Height &&
+                    _prevQuality == quality &&
+                    _prevFrameBytes != null &&
+                    AreFramesIdentical(_prevFrameBytes, _currFrameBytes))
+                {
+                    return true;
+                }
+
+                // Swap buffers in O(1) without allocating
+                (_prevFrameBytes, _currFrameBytes) = (_currFrameBytes, _prevFrameBytes);
+                _prevW = bmp.Width;
+                _prevH = bmp.Height;
+                _prevQuality = quality;
+                _hasPrevFrame = true;
+                return false;
+            }
+            finally
+            {
+                bmp.UnlockBits(data);
             }
         }
 
@@ -741,6 +806,9 @@ public sealed class RemoteDesktopService
             _scaledBmp?.Dispose();
             _encoderParams?.Dispose();
             _jpegBuffer.Dispose();
+            _currFrameBytes = null;
+            _prevFrameBytes = null;
+            _hasPrevFrame = false;
         }
     }
 }

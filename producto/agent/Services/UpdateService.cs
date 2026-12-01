@@ -18,7 +18,7 @@ public sealed record UpdateInfo(
 
 public static class UpdateService
 {
-    public const string CurrentVersion = "1.7.1";
+    public const string CurrentVersion = "1.8.0";
     public const string RepoOwner = "markhistorik12-star";
     public const string RepoName = "pc-remote-control";
     public const long MaxInstallerBytes = 300L * 1024 * 1024; // 300 MB hard cap
