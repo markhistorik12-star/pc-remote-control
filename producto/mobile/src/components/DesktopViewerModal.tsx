@@ -41,6 +41,7 @@ const PRESETS: Record<
 
 const LENS_SIZE = 116;
 const LENS_ZOOM = 3;
+const ZOOM_QUALITY = 82;
 
 export default function DesktopViewerModal({
   isOpen,
@@ -366,6 +367,10 @@ export default function DesktopViewerModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, ip, port, token, reconnectSeed, renderMagnifierLens]);
 
+  // While pinch-zoomed, stream at the monitor's native width and higher JPEG quality so text stays sharp
+  const zoomed = zoom > 1.01;
+  const nativeWidth = monitors[monitorIndex]?.width ?? 0;
+
   // Push live monitor/quality updates over the open WebSocket without dropping connection
   useEffect(() => {
     if (!isOpen) return;
@@ -373,11 +378,11 @@ export default function DesktopViewerModal({
     dispatchCommand({
       type: 'config',
       monitorIndex,
-      quality: cfg.quality,
-      maxWidth: cfg.maxWidth,
+      quality: zoomed ? Math.max(cfg.quality, ZOOM_QUALITY) : cfg.quality,
+      maxWidth: zoomed ? Math.max(cfg.maxWidth, nativeWidth) : cfg.maxWidth,
       fps: cfg.fps,
     });
-  }, [isOpen, monitorIndex, preset, dispatchCommand]);
+  }, [isOpen, monitorIndex, preset, zoomed, nativeWidth, dispatchCommand]);
 
   if (!isOpen) return null;
 

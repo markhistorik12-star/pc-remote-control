@@ -187,4 +187,30 @@ describe('DesktopViewerModal (Interactive Remote Desktop)', () => {
       ws.sentMessages.some((m) => m.includes('"type":"click"') && m.includes('"button":"left"') && m.includes('0.95'))
     ).toBe(true);
   });
+
+  it('streams at native monitor width and higher quality while zoomed, then returns to the preset', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        success: true,
+        monitors: [{ index: 0, name: 'Pantalla 1', x: 0, y: 0, width: 2560, height: 1440, isPrimary: true }],
+      }),
+    }) as unknown as typeof fetch;
+
+    render(
+      <DesktopViewerModal isOpen={true} onClose={vi.fn()} ip="192.168.0.10" port={5050} token="ABC234" pcName="PC" />
+    );
+    const ws = MockWebSocket.instances[0];
+    const lastConfig = () => JSON.parse([...ws.sentMessages].reverse().find((m) => m.includes('"type":"config"'))!);
+
+    expect(lastConfig()).toMatchObject({ maxWidth: 1280, quality: 54 });
+
+    fireEvent.click(screen.getByLabelText('Acercar zoom'));
+    // native width arrives with the async monitor list
+    await waitFor(() => expect(lastConfig()).toMatchObject({ maxWidth: 2560, quality: 82, fps: 30 }));
+
+    fireEvent.click(screen.getByLabelText('Alejar zoom'));
+    expect(lastConfig()).toMatchObject({ maxWidth: 1280, quality: 54 });
+  });
 });
