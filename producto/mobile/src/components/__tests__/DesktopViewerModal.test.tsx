@@ -61,7 +61,7 @@ describe('DesktopViewerModal (Interactive Remote Desktop)', () => {
     globalThis.fetch = originalFetch;
   });
 
-  it('connects at 30 FPS on canvas, cycles presets, toggles immersive fullscreen, and cleans up on close', async () => {
+  it('connects at 60 FPS on canvas, cycles presets, toggles immersive fullscreen, and cleans up on close', async () => {
     const onClose = vi.fn();
     const { unmount } = render(
       <DesktopViewerModal
@@ -77,7 +77,7 @@ describe('DesktopViewerModal (Interactive Remote Desktop)', () => {
     expect(MockWebSocket.instances).toHaveLength(1);
     const ws = MockWebSocket.instances[0];
     expect(ws.url).toContain('ws://192.168.0.10:5050/api/desktop/ws?token=ABC234');
-    expect(ws.url).toContain('fps=30');
+    expect(ws.url).toContain('fps=60');
 
     // Renders on accelerated <canvas>
     const canvas = screen.getByLabelText('Pantalla del PC');
@@ -98,14 +98,19 @@ describe('DesktopViewerModal (Interactive Remote Desktop)', () => {
     fireEvent.click(screen.getByText('Enviar'));
     expect(ws.sentMessages.some((m) => m.includes('"type":"text"') && m.includes('Hola Mundo!'))).toBe(true);
 
-    // Cycle presets: 30 FPS -> 720p -> 1080p
+    // Cycle presets: 60 FPS -> 30 FPS -> 720p -> 1080p -> Ahorro
     const qualityBtn = screen.getByLabelText('Cambiar calidad y FPS');
+    expect(qualityBtn.textContent).toBe('60 FPS');
+    fireEvent.click(qualityBtn);
     expect(qualityBtn.textContent).toBe('30 FPS');
     fireEvent.click(qualityBtn);
     expect(qualityBtn.textContent).toBe('720p');
     fireEvent.click(qualityBtn);
     expect(qualityBtn.textContent).toBe('1080p');
     expect(ws.sentMessages.some((m) => m.includes('"maxWidth":1920'))).toBe(true);
+    fireEvent.click(qualityBtn);
+    expect(qualityBtn.textContent).toBe('Ahorro');
+    expect(ws.sentMessages.some((m) => m.includes('"maxWidth":960') && m.includes('"fps":10'))).toBe(true);
 
     // Enter immersive horizontal fullscreen -> hides bars and displays floating menu button
     fireEvent.click(screen.getByLabelText('Pantalla completa horizontal'));
@@ -208,9 +213,15 @@ describe('DesktopViewerModal (Interactive Remote Desktop)', () => {
 
     fireEvent.click(screen.getByLabelText('Acercar zoom'));
     // native width arrives with the async monitor list
-    await waitFor(() => expect(lastConfig()).toMatchObject({ maxWidth: 2560, quality: 82, fps: 30 }));
+    await waitFor(() => expect(lastConfig()).toMatchObject({ maxWidth: 2560, quality: 82, fps: 60 }));
 
     fireEvent.click(screen.getByLabelText('Alejar zoom'));
     expect(lastConfig()).toMatchObject({ maxWidth: 1280, quality: 54 });
+
+    // Ahorro mode keeps its low resolution even when zoomed, to save data
+    const qualityBtn = screen.getByLabelText('Cambiar calidad y FPS');
+    while (qualityBtn.textContent !== 'Ahorro') fireEvent.click(qualityBtn);
+    fireEvent.click(screen.getByLabelText('Acercar zoom'));
+    expect(lastConfig()).toMatchObject({ maxWidth: 960, quality: 45, fps: 10 });
   });
 });

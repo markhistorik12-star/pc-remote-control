@@ -259,7 +259,7 @@ public sealed class RemoteDesktopService
         return (targetX, targetY);
     }
 
-    public static int ClampFps(int fps) => Math.Clamp(fps, 4, 30);
+    public static int ClampFps(int fps) => Math.Clamp(fps, 4, 60);
 
     public static bool AreFramesIdentical(ReadOnlySpan<byte> previous, ReadOnlySpan<byte> current) =>
         previous.Length > 0 && previous.SequenceEqual(current);
