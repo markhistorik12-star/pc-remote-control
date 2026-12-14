@@ -10,7 +10,7 @@ namespace PCRemote.Agent.Tray;
 
 public class PairingForm : Form
 {
-    // Dimensiones lÃ³gicas (96 DPI). Todo se escala con UiScale.
+    // Dimensiones lógicas (96 DPI). Todo se escala con UiScale.
     private const int FormW = 680;
     private const int FormH = 478;
     private const int Pad = 32;
@@ -68,20 +68,20 @@ public class PairingForm : Form
 
         _copyBtn = new ModernButton
         {
-            Text = "Copiar datos de conexiÃ³n",
+            Text = "Copiar datos de conexión",
             IsPrimary = true,
             Bounds = UiScale.R(rightX, 296, rightW, 46)
         };
         _copyBtn.Click += (_, _) =>
         {
             Clipboard.SetText($"IP: {_currentIpPort} | Token: {_currentToken}");
-            _copyBtn.Text = "âœ“  Â¡Copiado al portapapeles!";
+            _copyBtn.Text = "✓  ¡Copiado al portapapeles!";
             _copyBtn.UseSuccessTone = true;
             _copyBtn.Invalidate();
             var t = new System.Windows.Forms.Timer { Interval = 1800 };
             t.Tick += (_, _) =>
             {
-                _copyBtn.Text = "Copiar datos de conexiÃ³n";
+                _copyBtn.Text = "Copiar datos de conexión";
                 _copyBtn.UseSuccessTone = false;
                 _copyBtn.Invalidate();
                 t.Stop();
@@ -99,7 +99,7 @@ public class PairingForm : Form
         _regenBtn.Click += (_, _) =>
         {
             var confirm = MessageBox.Show(
-                "Â¿Generar un nuevo cÃ³digo Token? TendrÃ¡s que volver a vincular tu telÃ©fono.",
+                "¿Generar un nuevo código Token? Tendrás que volver a vincular tu teléfono.",
                 "Regenerar Token",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Question);
@@ -138,7 +138,7 @@ public class PairingForm : Form
         _updateBannerBtn = new ModernButton
         {
             Text = _availableUpdate is { UpdateAvailable: true }
-                ? $"â†‘  Nueva versiÃ³n v{_availableUpdate.LatestVersion} disponible â€” Ver novedades"
+                ? $"↑  Nueva versión v{_availableUpdate.LatestVersion} disponible — Ver novedades"
                 : "Buscar actualizaciones",
             IsPrimary = false,
             UseSuccessTone = _availableUpdate is { UpdateAvailable: true },
@@ -156,7 +156,7 @@ public class PairingForm : Form
         _availableUpdate = info;
         if (info is { UpdateAvailable: true })
         {
-            _updateBannerBtn.Text = $"â†‘  Nueva versiÃ³n v{info.LatestVersion} disponible â€” Ver novedades";
+            _updateBannerBtn.Text = $"↑  Nueva versión v{info.LatestVersion} disponible — Ver novedades";
             _updateBannerBtn.UseSuccessTone = true;
         }
         else
@@ -203,7 +203,7 @@ public class PairingForm : Form
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-        UiScale.Apply(g); // a partir de aquÃ­ todo en pÃ­xeles lÃ³gicos
+        UiScale.Apply(g); // a partir de aquí todo en píxeles lógicos
 
         const int rightX = Pad + 252 + 20;
         const int rightW = FormW - Pad - rightX;
@@ -226,7 +226,7 @@ public class PairingForm : Form
             g.DrawLine(sepPen, Pad, 84, FormW - Pad, 84);
         }
 
-        // Ãcono + tÃ­tulo + badge de versiÃ³n
+        // Ícono + título + badge de versión
         g.DrawImage(_brandBitmap, new Rectangle(Pad, 22, 42, 42));
 
         int textX = Pad + 42 + 14; // 88
@@ -257,12 +257,12 @@ public class PairingForm : Form
         using (var subBrush = new SolidBrush(TextMuted))
         using (var nowrap = new StringFormat { FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter })
         {
-            g.DrawString("Agente de escritorio â€¢ Red local segura", subFont, subBrush,
+            g.DrawString("Agente de escritorio • Red local segura", subFont, subBrush,
                 new RectangleF(textX, 49, 300, 20), nowrap);
         }
 
-        // PÃ­ldora de estado (alineada a la derecha)
-        var statusText = $"â—  En lÃ­nea  Â·  {Environment.MachineName}";
+        // Píldora de estado (alineada a la derecha)
+        var statusText = $"●  En línea  ·  {Environment.MachineName}";
         using (var pillFont = UiScale.Font("Segoe UI Semibold", 8.4f, FontStyle.Bold))
         using (var nowrap = new StringFormat(StringFormat.GenericTypographic) { FormatFlags = StringFormatFlags.NoWrap })
         {
@@ -322,16 +322,16 @@ public class PairingForm : Form
         using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
         {
             g.DrawString(
-                "Escanea este cÃ³digo desde\nla app Android",
+                "Escanea este código desde\nla app Android",
                 hintFont,
                 hintBrush,
                 new RectangleF(qrPanel.X + 12, qrWhiteRect.Bottom + 10, qrPanel.Width - 24, qrPanel.Bottom - qrWhiteRect.Bottom - 22),
                 sf);
         }
 
-        // Columna derecha: tarjetas de conexiÃ³n
-        DrawInfoCard(g, new Rectangle(rightX, 104, rightW, 84), "DIRECCIÃ“N IP / PUERTO (WI-FI)", _currentIpPort, TextPrimary, 14f);
-        DrawInfoCard(g, new Rectangle(rightX, 104 + 84 + Gap, rightW, 84), "TOKEN DE VINCULACIÃ“N", _spacedToken, AccentSky, 17f);
+        // Columna derecha: tarjetas de conexión
+        DrawInfoCard(g, new Rectangle(rightX, 104, rightW, 84), "DIRECCIÓN IP / PUERTO (WI-FI)", _currentIpPort, TextPrimary, 14f);
+        DrawInfoCard(g, new Rectangle(rightX, 104 + 84 + Gap, rightW, 84), "TOKEN DE VINCULACIÓN", _spacedToken, AccentSky, 17f);
     }
 
     private static void DrawInfoCard(Graphics g, Rectangle rect, string label, string value, Color valueColor, float fontSize)

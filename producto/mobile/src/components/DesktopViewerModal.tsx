@@ -19,7 +19,7 @@ interface DesktopViewerModalProps {
 }
 
 type PointerMode = 'direct' | 'trackpad';
-type StreamPreset = 'ultra' | 'balanced' | 'hd';
+type StreamPreset = 'fluid60' | 'ultra' | 'balanced' | 'hd' | 'eco';
 
 interface MagnifierState {
   stageX: number;
@@ -28,19 +28,23 @@ interface MagnifierState {
   normY: number;
 }
 
-const PRESET_ORDER: StreamPreset[] = ['ultra', 'balanced', 'hd'];
+const PRESET_ORDER: StreamPreset[] = ['fluid60', 'ultra', 'balanced', 'hd', 'eco'];
 
 const PRESETS: Record<
   StreamPreset,
   { shortLabel: string; label: string; maxWidth: number; quality: number; fps: number }
 > = {
+  fluid60: { shortLabel: '60 FPS', label: 'Normal 60 FPS', maxWidth: 1280, quality: 54, fps: 60 },
   ultra: { shortLabel: '30 FPS', label: 'Ultra Fluido 30 FPS', maxWidth: 1280, quality: 54, fps: 30 },
   balanced: { shortLabel: '720p', label: 'Fluido 720p', maxWidth: 1280, quality: 60, fps: 16 },
   hd: { shortLabel: '1080p', label: 'Nítido 1080p', maxWidth: 1920, quality: 72, fps: 12 },
+  // Ahorro: menos datos y CPU; no sube resolución al hacer zoom
+  eco: { shortLabel: 'Ahorro', label: 'Modo ahorro', maxWidth: 960, quality: 45, fps: 10 },
 };
 
 const LENS_SIZE = 116;
 const LENS_ZOOM = 3;
+const ZOOM_QUALITY = 82;
 
 export default function DesktopViewerModal({
   isOpen,
@@ -52,7 +56,7 @@ export default function DesktopViewerModal({
 }: DesktopViewerModalProps) {
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [monitorIndex, setMonitorIndex] = useState(0);
-  const [preset, setPreset] = useState<StreamPreset>('ultra');
+  const [preset, setPreset] = useState<StreamPreset>('fluid60');
   const [pointerMode, setPointerMode] = useState<PointerMode>('direct');
   const [magnifierEnabled, setMagnifierEnabled] = useState(true);
   const [rightClickArmed, setRightClickArmed] = useState(false);
@@ -366,6 +370,10 @@ export default function DesktopViewerModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, ip, port, token, reconnectSeed, renderMagnifierLens]);
 
+  // While pinch-zoomed, stream at the monitor's native width and higher JPEG quality so text stays sharp
+  const zoomed = zoom > 1.01 && preset !== 'eco';
+  const nativeWidth = monitors[monitorIndex]?.width ?? 0;
+
   // Push live monitor/quality updates over the open WebSocket without dropping connection
   useEffect(() => {
     if (!isOpen) return;
@@ -373,11 +381,11 @@ export default function DesktopViewerModal({
     dispatchCommand({
       type: 'config',
       monitorIndex,
-      quality: cfg.quality,
-      maxWidth: cfg.maxWidth,
+      quality: zoomed ? Math.max(cfg.quality, ZOOM_QUALITY) : cfg.quality,
+      maxWidth: zoomed ? Math.max(cfg.maxWidth, nativeWidth) : cfg.maxWidth,
       fps: cfg.fps,
     });
-  }, [isOpen, monitorIndex, preset, dispatchCommand]);
+  }, [isOpen, monitorIndex, preset, zoomed, nativeWidth, dispatchCommand]);
 
   if (!isOpen) return null;
 
@@ -757,7 +765,7 @@ export default function DesktopViewerModal({
           title={PRESETS[preset].label}
           aria-label="Cambiar calidad y FPS"
           className={`h-8 px-2.5 rounded-lg border text-[11px] font-semibold active:bg-muted ${
-            preset === 'ultra'
+            preset === 'fluid60' || preset === 'ultra'
               ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
               : 'border-border bg-muted/60 text-foreground'
           }`}

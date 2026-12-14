@@ -259,7 +259,7 @@ public sealed class RemoteDesktopService
         return (targetX, targetY);
     }
 
-    public static int ClampFps(int fps) => Math.Clamp(fps, 4, 30);
+    public static int ClampFps(int fps) => Math.Clamp(fps, 4, 60);
 
     public static bool AreFramesIdentical(ReadOnlySpan<byte> previous, ReadOnlySpan<byte> current) =>
         previous.Length > 0 && previous.SequenceEqual(current);
@@ -359,7 +359,7 @@ public sealed class RemoteDesktopService
 
         int monitorIdx = Math.Max(0, initialMonitor);
         int quality = Math.Clamp(initialQuality, 25, 90);
-        int maxWidth = Math.Clamp(initialMaxWidth, 480, 1920);
+        int maxWidth = Math.Clamp(initialMaxWidth, 480, 3840);
         int fps = ClampFps(initialFps);
         int forceKeyframe = 1;
 
@@ -401,7 +401,7 @@ public sealed class RemoteDesktopService
                                 {
                                     Volatile.Write(ref monitorIdx, Math.Max(0, cmd.MonitorIndex));
                                     if (cmd.Quality.HasValue) Volatile.Write(ref quality, Math.Clamp(cmd.Quality.Value, 25, 90));
-                                    if (cmd.MaxWidth.HasValue) Volatile.Write(ref maxWidth, Math.Clamp(cmd.MaxWidth.Value, 480, 1920));
+                                    if (cmd.MaxWidth.HasValue) Volatile.Write(ref maxWidth, Math.Clamp(cmd.MaxWidth.Value, 480, 3840));
                                     if (cmd.Fps.HasValue) Volatile.Write(ref fps, ClampFps(cmd.Fps.Value));
                                     Interlocked.Exchange(ref forceKeyframe, 1);
                                 }

@@ -388,10 +388,11 @@ public sealed class SecurityAndServicesTests : IDisposable
     }
 
     [Fact]
-    public void RemoteDesktopService_Supports30FpsAndDetectsIdenticalFrames()
+    public void RemoteDesktopService_Supports60FpsAndDetectsIdenticalFrames()
     {
         Assert.Equal(30, RemoteDesktopService.ClampFps(30));
-        Assert.Equal(30, RemoteDesktopService.ClampFps(60));
+        Assert.Equal(60, RemoteDesktopService.ClampFps(60));
+        Assert.Equal(60, RemoteDesktopService.ClampFps(120));
         Assert.Equal(4, RemoteDesktopService.ClampFps(1));
         Assert.Equal(16, RemoteDesktopService.ClampFps(16));
 
