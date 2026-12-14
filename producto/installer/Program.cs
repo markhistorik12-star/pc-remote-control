@@ -451,7 +451,7 @@ internal sealed class InstallerForm : Form
             var titleW = g.MeasureString(title, titleFont, PointF.Empty, tight).Width;
 
             using var verFont = UiScale.Font("Segoe UI Semibold", 8.2f, FontStyle.Bold);
-            var verLabel = "v1.8.0";
+            var verLabel = "v1.8.2";
             var verTextW = g.MeasureString(verLabel, verFont, PointF.Empty, tight).Width;
             var verRect = new Rectangle(textX + (int)Math.Ceiling(titleW) + 10, 28, (int)Math.Ceiling(verTextW) + 18, 22);
             using var verPath = Program.RoundedRect(verRect, 11);
