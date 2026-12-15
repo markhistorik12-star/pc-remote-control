@@ -25,6 +25,7 @@ import java.util.Locale;
 public class AppUpdaterPlugin extends Plugin {
 
     private static final long MAX_APK_BYTES = 150L * 1024L * 1024L; // 150 MB hard cap
+    private static final int MAX_MANIFEST_BYTES = 65536; // 64 KB hard cap for SHA256SUMS.txt
 
     private static boolean isAllowedUpdateUrl(String rawUrl) {
         if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
@@ -55,6 +56,78 @@ public class AppUpdaterPlugin extends Plugin {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    @PluginMethod
+    public void fetchChecksums(PluginCall call) {
+        String manifestUrl = call.getString("url");
+        if (!isAllowedUpdateUrl(manifestUrl)) {
+            call.reject("URL de manifiesto SHA-256 no permitida.");
+            return;
+        }
+
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                String currentUrl = manifestUrl.trim();
+                for (int redirect = 0; redirect < 6; redirect++) {
+                    if (!isAllowedUpdateUrl(currentUrl)) {
+                        call.reject("Redirección de manifiesto no permitida.");
+                        return;
+                    }
+                    conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(10000);
+                    conn.setReadTimeout(10000);
+                    conn.setRequestProperty("User-Agent", "PCRemoteHub-Android");
+                    int code = conn.getResponseCode();
+                    if (code == HttpURLConnection.HTTP_MOVED_TEMP
+                        || code == HttpURLConnection.HTTP_MOVED_PERM
+                        || code == HttpURLConnection.HTTP_SEE_OTHER
+                        || code == 307
+                        || code == 308) {
+                        String loc = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        conn = null;
+                        if (loc == null || loc.isEmpty()) {
+                            call.reject("Redirección inválida al descargar manifiesto.");
+                            return;
+                        }
+                        currentUrl = new URL(new URL(currentUrl), loc).toString();
+                        continue;
+                    }
+                    break;
+                }
+
+                if (conn == null || conn.getResponseCode() < 200 || conn.getResponseCode() >= 300) {
+                    call.reject("No se pudo descargar SHA256SUMS.txt.");
+                    return;
+                }
+
+                try (InputStream in = conn.getInputStream()) {
+                    byte[] buf = new byte[4096];
+                    java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                    int total = 0;
+                    int read;
+                    while ((read = in.read(buf)) != -1) {
+                        total += read;
+                        if (total > MAX_MANIFEST_BYTES) {
+                            call.reject("El manifiesto SHA-256 excede el tamaño permitido.");
+                            return;
+                        }
+                        baos.write(buf, 0, read);
+                    }
+                    String text = new String(baos.toByteArray(), StandardCharsets.UTF_8);
+                    call.resolve(new JSObject().put("text", text));
+                }
+            } catch (Exception ex) {
+                call.reject("Error al leer SHA256SUMS.txt: " + ex.getMessage());
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        }).start();
     }
 
     @PluginMethod

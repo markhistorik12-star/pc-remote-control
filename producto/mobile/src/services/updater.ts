@@ -1,6 +1,6 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 
-export const APP_VERSION = '1.9.1';
+export const APP_VERSION = '1.9.2';
 const REPO_OWNER = 'markhistorik12-star';
 const REPO_NAME = 'pc-remote-control';
 const CANONICAL_RELEASES_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
@@ -24,6 +24,7 @@ export interface AppUpdateInfo {
 }
 
 interface AppUpdaterPluginApi {
+  fetchChecksums(options: { url: string }): Promise<{ text: string }>;
   downloadAndInstall(options: { url: string; expectedSha256: string }): Promise<{ started: boolean }>;
   addListener(
     eventName: 'downloadProgress',
@@ -142,6 +143,10 @@ export function parseChangelogLines(rawMarkdown: string | null | undefined): Cha
       .replace(/\*(.+?)\*/g, '$1')
       .trim();
 
+    if (/^[0-9a-fA-F]{64}\s+/.test(clean) || clean.startsWith('```')) {
+      continue;
+    }
+
     if (clean) {
       if (currentSection === 'android') {
         androidItems.push({ kind: 'bullet', text: clean });
@@ -204,7 +209,7 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo | null> {
       body?: string;
       html_url?: string;
       published_at?: string;
-      assets?: Array<{ name?: string; browser_download_url?: string }>;
+      assets?: Array<{ name?: string; browser_download_url?: string; digest?: string | null }>;
     };
 
     const latestVersion = (data.tag_name || '').trim().replace(/^v/i, '');
@@ -213,6 +218,7 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo | null> {
     let apkDownloadUrl: string | null = null;
     let apkFileName = 'PCRemote-Product.apk';
     let checksumsUrl: string | null = null;
+    let apiAssetSha256: string | null = null;
     if (Array.isArray(data.assets)) {
       const exact = data.assets.find(
         (a) => (a.name || '').toLowerCase() === 'pcremote-product.apk'
@@ -221,6 +227,12 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo | null> {
       if (anyApk?.browser_download_url && isAllowedGitHubAssetUrl(anyApk.browser_download_url)) {
         apkDownloadUrl = anyApk.browser_download_url;
         apkFileName = anyApk.name || apkFileName;
+        if (typeof anyApk.digest === 'string') {
+          const digestMatch = /^sha256:([0-9a-fA-F]{64})$/i.exec(anyApk.digest.trim());
+          if (digestMatch) {
+            apiAssetSha256 = digestMatch[1].toLowerCase();
+          }
+        }
       }
 
       const sums = data.assets.find((a) => {
@@ -235,16 +247,26 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo | null> {
     let expectedSha256: string | null = null;
     if (checksumsUrl) {
       try {
-        const sumRes = await fetch(checksumsUrl, { method: 'GET', signal: controller.signal });
-        if (sumRes.ok) {
-          const text = await sumRes.text();
-          if (text.length <= 65536) {
-            expectedSha256 = parseSha256Manifest(text, apkFileName);
+        if (Capacitor.isNativePlatform()) {
+          const nativeSums = await AppUpdaterNative.fetchChecksums({ url: checksumsUrl });
+          if (nativeSums?.text && nativeSums.text.length <= 65536) {
+            expectedSha256 = parseSha256Manifest(nativeSums.text, apkFileName);
+          }
+        } else {
+          const sumRes = await fetch(checksumsUrl, { method: 'GET', signal: controller.signal });
+          if (sumRes.ok) {
+            const text = await sumRes.text();
+            if (text.length <= 65536) {
+              expectedSha256 = parseSha256Manifest(text, apkFileName);
+            }
           }
         }
       } catch {
-        // Fallback to release body below
+        // Fallback to GitHub API digest or release body below
       }
+    }
+    if (!expectedSha256 && apiAssetSha256) {
+      expectedSha256 = apiAssetSha256;
     }
     if (!expectedSha256) {
       expectedSha256 = parseSha256Manifest(data.body, apkFileName);
