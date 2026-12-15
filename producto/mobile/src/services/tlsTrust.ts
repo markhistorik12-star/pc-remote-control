@@ -1,4 +1,4 @@
-import { Capacitor, registerPlugin } from '@capacitor/core';
+import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 
 interface TlsTrustPluginApi {
   setPinnedHosts(options: { pins: Record<string, string> }): Promise<{ count: number }>;
@@ -17,6 +17,49 @@ interface TlsTrustPluginApi {
     fingerprint?: string;
     proof?: string;
   }>;
+  requestJson(options: {
+    ip: string;
+    port: number;
+    endpoint: string;
+    method: 'GET' | 'POST';
+    token: string;
+    bodyJson?: string;
+    timeoutMs?: number;
+  }): Promise<{ status: number; body: string }>;
+  uploadFile(options: {
+    ip: string;
+    port: number;
+    token: string;
+    root: string;
+    path?: string;
+    fileName: string;
+    mimeType: string;
+    base64Data: string;
+    timeoutMs?: number;
+  }): Promise<{ status: number; body: string }>;
+  downloadFile(options: {
+    ip: string;
+    port: number;
+    token: string;
+    root: string;
+    path: string;
+    timeoutMs?: number;
+  }): Promise<{ status: number; contentType?: string; base64Data?: string; errorBody?: string }>;
+  connectDesktopWs(options: {
+    ip: string;
+    port: number;
+    pathAndQuery: string;
+  }): Promise<{ connecting: boolean }>;
+  sendDesktopWs(options: { text: string }): Promise<{ sent: boolean }>;
+  closeDesktopWs(): Promise<{ closed: boolean }>;
+  addListener(
+    eventName: 'desktopFrame',
+    listenerFunc: (event: { data: string }) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'desktopStatus',
+    listenerFunc: (event: { status: 'live' | 'closed' | 'error' }) => void
+  ): Promise<PluginListenerHandle>;
 }
 
 const TlsTrustNative = registerPlugin<TlsTrustPluginApi>('TlsTrust');
@@ -81,3 +124,51 @@ export async function probeLanPcTls(
     return { found: false };
   }
 }
+
+export async function nativePinnedRequestJson(options: {
+  ip: string;
+  port: number;
+  endpoint: string;
+  method: 'GET' | 'POST';
+  token: string;
+  bodyJson?: string;
+  timeoutMs?: number;
+}): Promise<{ status: number; body: string }> {
+  return TlsTrustNative.requestJson(options);
+}
+
+export async function nativePinnedUploadFile(options: {
+  ip: string;
+  port: number;
+  token: string;
+  root: string;
+  path?: string;
+  fileName: string;
+  mimeType: string;
+  base64Data: string;
+  timeoutMs?: number;
+}): Promise<{ status: number; body: string }> {
+  return TlsTrustNative.uploadFile(options);
+}
+
+export async function nativePinnedDownloadFile(options: {
+  ip: string;
+  port: number;
+  token: string;
+  root: string;
+  path: string;
+  timeoutMs?: number;
+}): Promise<{ status: number; contentType?: string; base64Data?: string; errorBody?: string }> {
+  return TlsTrustNative.downloadFile(options);
+}
+
+export const nativeDesktopWs = {
+  connect: (ip: string, port: number, pathAndQuery: string) =>
+    TlsTrustNative.connectDesktopWs({ ip: ip.trim(), port, pathAndQuery }),
+  send: (text: string) => TlsTrustNative.sendDesktopWs({ text }),
+  close: () => TlsTrustNative.closeDesktopWs(),
+  onFrame: (listener: (event: { data: string }) => void) =>
+    TlsTrustNative.addListener('desktopFrame', listener),
+  onStatus: (listener: (event: { status: 'live' | 'closed' | 'error' }) => void) =>
+    TlsTrustNative.addListener('desktopStatus', listener),
+};

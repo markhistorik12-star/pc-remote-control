@@ -1,5 +1,8 @@
 import { Capacitor } from '@capacitor/core';
 import {
+  nativePinnedDownloadFile,
+  nativePinnedRequestJson,
+  nativePinnedUploadFile,
   normalizeSha256Fingerprint,
   pinHostCertificate,
   probeLanPcTls,
@@ -146,6 +149,34 @@ async function requestApi<T = ApiResponse>(
       success: false,
       message: 'Dirección IP o puerto no válidos.',
     } as T & ApiResponse;
+  }
+
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const nativeRes = await nativePinnedRequestJson({
+        ip: cleanIp,
+        port: cleanPort,
+        endpoint,
+        method,
+        token: token.trim(),
+        bodyJson: method !== 'GET' && body !== undefined ? JSON.stringify(body) : undefined,
+        timeoutMs,
+      });
+      const data = nativeRes.body ? JSON.parse(nativeRes.body) : {};
+      if (nativeRes.status < 200 || nativeRes.status >= 300) {
+        return {
+          ...data,
+          success: false,
+          message: data?.message || `Error HTTP ${nativeRes.status}`,
+        };
+      }
+      return { success: true, message: data?.message || 'OK', ...data };
+    } catch {
+      return {
+        success: false,
+        message: 'No se pudo conectar con el PC. Verifica que esté encendido y en el mismo Wi-Fi.',
+      } as T & ApiResponse;
+    }
   }
 
   const url = `https://${cleanIp}:${cleanPort}${endpoint}`;
@@ -484,7 +515,30 @@ export const openPcFolder = (
 
 export const BRIDGE_MAX_BYTES = 20 * 1024 * 1024; // 20 MB max for Phone-as-Bridge PC <-> PC transfer
 
-export function uploadFileToPc(
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('No se pudo leer el archivo.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function base64ToBlob(base64: string, contentType: string): Blob {
+  const binary = atob(base64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: contentType || 'application/octet-stream' });
+}
+
+export async function uploadFileToPc(
   ip: string,
   port: number,
   token: string,
@@ -497,10 +551,50 @@ export function uploadFileToPc(
   const cleanIp = ip.trim();
   const cleanPort = Number(port);
   if (!isValidTargetEndpoint(cleanIp, cleanPort)) {
-    return Promise.resolve({ success: false, message: 'Dirección IP o puerto no válidos.' });
+    return { success: false, message: 'Dirección IP o puerto no válidos.' };
   }
 
   const finalName = overrideFileName || (file instanceof File ? file.name : 'archivo.bin');
+
+  if (Capacitor.isNativePlatform()) {
+    try {
+      onProgress?.(15);
+      const base64Data = await blobToBase64(file);
+      onProgress?.(45);
+      const nativeRes = await nativePinnedUploadFile({
+        ip: cleanIp,
+        port: cleanPort,
+        token: token.trim(),
+        root,
+        path,
+        fileName: finalName,
+        mimeType: file.type || 'application/octet-stream',
+        base64Data,
+        timeoutMs: 180000,
+      });
+      onProgress?.(100);
+      try {
+        const data = nativeRes.body ? JSON.parse(nativeRes.body) : {};
+        if (nativeRes.status >= 200 && nativeRes.status < 300) {
+          return { success: true, message: data?.message || 'Archivo enviado', ...data };
+        }
+        return { success: false, message: data?.message || `Error HTTP ${nativeRes.status}` };
+      } catch {
+        return {
+          success: nativeRes.status >= 200 && nativeRes.status < 300,
+          message:
+            nativeRes.status >= 200 && nativeRes.status < 300
+              ? 'Archivo enviado'
+              : `Error HTTP ${nativeRes.status}`,
+        };
+      }
+    } catch {
+      return {
+        success: false,
+        message: 'No se pudo enviar el archivo. Verifica la conexión Wi-Fi con el PC.',
+      };
+    }
+  }
 
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
@@ -549,7 +643,7 @@ export function uploadFileToPc(
   });
 }
 
-export function downloadFileBlobFromPc(
+export async function downloadFileBlobFromPc(
   ip: string,
   port: number,
   token: string,
@@ -561,7 +655,42 @@ export function downloadFileBlobFromPc(
   const cleanPort = Number(port);
   const cleanToken = token.trim();
   if (!isValidTargetEndpoint(cleanIp, cleanPort) || !cleanToken || !relativePath.trim()) {
-    return Promise.resolve({ success: false, message: 'Parámetros de descarga no válidos.' });
+    return { success: false, message: 'Parámetros de descarga no válidos.' };
+  }
+
+  if (Capacitor.isNativePlatform()) {
+    try {
+      onProgress?.(20);
+      const nativeRes = await nativePinnedDownloadFile({
+        ip: cleanIp,
+        port: cleanPort,
+        token: cleanToken,
+        root,
+        path: relativePath,
+        timeoutMs: 120000,
+      });
+      onProgress?.(90);
+      if (nativeRes.status < 200 || nativeRes.status >= 300 || !nativeRes.base64Data) {
+        return {
+          success: false,
+          message: `Error HTTP ${nativeRes.status} al leer el archivo del PC origen.`,
+        };
+      }
+      const blob = base64ToBlob(
+        nativeRes.base64Data,
+        nativeRes.contentType || 'application/octet-stream'
+      );
+      if (blob.size === 0) {
+        return { success: false, message: 'El archivo recibido está vacío.' };
+      }
+      if (blob.size > BRIDGE_MAX_BYTES) {
+        return { success: false, message: 'El archivo supera el límite de 20 MB del modo puente.' };
+      }
+      onProgress?.(100);
+      return { success: true, blob, message: 'Archivo descargado en memoria.' };
+    } catch {
+      return { success: false, message: 'No se pudo descargar el archivo desde el PC origen.' };
+    }
   }
 
   return new Promise((resolve) => {

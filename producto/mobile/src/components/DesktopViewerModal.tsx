@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
 import {
   getDesktopMonitors,
   getDesktopWsUrl,
@@ -6,6 +7,7 @@ import {
   type DesktopInputPayload,
   type MonitorInfo,
 } from '../services/api';
+import { nativeDesktopWs } from '../services/tlsTrust';
 import { setImmersiveLandscape } from '../services/screenControl';
 import { MonitorIcon, RefreshCwIcon, XIcon } from './ui/Icons';
 
@@ -81,6 +83,7 @@ export default function DesktopViewerModal({
   const magnifierStateRef = useRef<MagnifierState | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const nativeWsLiveRef = useRef(false);
   const frameBusyRef = useRef(false);
   const framesInSecRef = useRef(0);
   const lastRemoteMoveRef = useRef(0);
@@ -115,6 +118,10 @@ export default function DesktopViewerModal({
 
   const dispatchCommand = useCallback(
     (payload: DesktopInputPayload) => {
+      if (Capacitor.isNativePlatform() && nativeWsLiveRef.current) {
+        void nativeDesktopWs.send(JSON.stringify(payload));
+        return;
+      }
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify(payload));
@@ -277,9 +284,6 @@ export default function DesktopViewerModal({
     setFpsCount(0);
 
     let disposed = false;
-    const ws = new WebSocket(wsUrl);
-    ws.binaryType = 'blob';
-    wsRef.current = ws;
 
     const fpsInterval = setInterval(() => {
       setFpsCount(framesInSecRef.current);
@@ -302,6 +306,69 @@ export default function DesktopViewerModal({
         }
       }
     };
+
+    if (Capacitor.isNativePlatform()) {
+      const parsedWs = new URL(wsUrl);
+      const pathAndQuery = `${parsedWs.pathname}${parsedWs.search}`;
+      const handles: PluginListenerHandle[] = [];
+
+      const startNativeWs = async () => {
+        const statusHandle = await nativeDesktopWs.onStatus((ev) => {
+          if (disposed) return;
+          if (ev.status === 'live') {
+            nativeWsLiveRef.current = true;
+            setStatus('live');
+          } else {
+            nativeWsLiveRef.current = false;
+            setStatus('error');
+          }
+        });
+        handles.push(statusHandle);
+
+        const frameHandle = await nativeDesktopWs.onFrame((ev) => {
+          if (disposed || frameBusyRef.current || !ev.data) return;
+          frameBusyRef.current = true;
+          const img = new Image();
+          img.onload = () => {
+            try {
+              drawSourceOnCanvas(img, img.naturalWidth || 1280, img.naturalHeight || 720);
+            } finally {
+              frameBusyRef.current = false;
+            }
+          };
+          img.onerror = () => {
+            frameBusyRef.current = false;
+          };
+          img.src = `data:image/jpeg;base64,${ev.data}`;
+        });
+        handles.push(frameHandle);
+
+        if (!disposed) {
+          try {
+            await nativeDesktopWs.connect(ip, port, pathAndQuery);
+          } catch {
+            if (!disposed) setStatus('error');
+          }
+        }
+      };
+
+      void startNativeWs();
+
+      return () => {
+        disposed = true;
+        nativeWsLiveRef.current = false;
+        clearInterval(fpsInterval);
+        frameBusyRef.current = false;
+        for (const h of handles) {
+          void h.remove();
+        }
+        void nativeDesktopWs.close();
+      };
+    }
+
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = 'blob';
+    wsRef.current = ws;
 
     ws.onopen = () => {
       setStatus('live');

@@ -8,13 +8,18 @@ import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
 import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 
 public final class PinnedCertStore {
     private static final String PREFS_NAME = "pcremote_tls_pins_v1";
@@ -133,6 +138,55 @@ public final class PinnedCertStore {
             }
         } catch (Exception ignored) {}
         return null;
+    }
+
+    public static String getPinnedFingerprint(Context ctx, String host) {
+        if (ctx == null || host == null) return null;
+        ensureLoaded(ctx);
+        String cleanHost = host.trim().toLowerCase(Locale.ROOT);
+        if (!isPrivateLanHost(cleanHost)) return null;
+        return MEMORY_PINS.get(cleanHost);
+    }
+
+    public static SSLContext createPinnedSslContext(Context ctx, String host) throws Exception {
+        String cleanHost = host != null ? host.trim().toLowerCase(Locale.ROOT) : "";
+        if (!isPrivateLanHost(cleanHost)) {
+            throw new CertificateException("Host is not a private LAN address: " + cleanHost);
+        }
+        String expectedFp = getPinnedFingerprint(ctx, cleanHost);
+        if (expectedFp == null) {
+            throw new CertificateException("No pinned TLS fingerprint registered for host: " + cleanHost);
+        }
+
+        X509TrustManager pinnedTm = new X509TrustManager() {
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                throw new CertificateException("Client certificates not supported");
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                if (chain == null || chain.length == 0 || chain[0] == null) {
+                    throw new CertificateException("Server sent empty certificate chain");
+                }
+                String actualFp = sha256Hex(chain[0].getEncoded());
+                if (actualFp == null || !MessageDigest.isEqual(
+                    expectedFp.getBytes(StandardCharsets.US_ASCII),
+                    actualFp.getBytes(StandardCharsets.US_ASCII)
+                )) {
+                    throw new CertificateException("TLS certificate SHA-256 fingerprint mismatch for " + cleanHost);
+                }
+            }
+
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return new X509Certificate[0];
+            }
+        };
+
+        SSLContext sslCtx = SSLContext.getInstance("TLS");
+        sslCtx.init(null, new TrustManager[] { pinnedTm }, null);
+        return sslCtx;
     }
 
     public static boolean isTrustedPinnedError(Context ctx, SslError error) {
