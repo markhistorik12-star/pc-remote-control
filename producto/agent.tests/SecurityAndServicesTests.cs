@@ -1,8 +1,12 @@
 using System.Net;
+using System.Net.Sockets;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using PCRemote.Agent;
 using PCRemote.Agent.Middleware;
 using PCRemote.Agent.Services;
+using PCRemote.Agent.Tray;
 using Xunit;
 
 namespace PCRemote.Agent.Tests;
@@ -43,6 +47,51 @@ public sealed class SecurityAndServicesTests : IDisposable
         var next = cfg.RegenerateToken();
         Assert.Equal(6, next.Length);
         Assert.True(cfg.ValidateToken(next));
+    }
+
+    [Fact]
+    public void AgentConfigService_GeneratesHighEntropyPairingProofKey_SignsDiscoveryChallenge_AndRotatesOnRegenerate()
+    {
+        var cfg = new AgentConfigService(_tempDir);
+        var proofKey1 = cfg.GetPairingProofKey();
+
+        Assert.Equal(64, proofKey1.Length);
+        Assert.Matches("^[0-9a-f]{64}$", proofKey1);
+
+        // Cross-platform vector match with TypeScript mobile verifier
+        const string vectorKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        const string vectorNonce = "aabbccddeeff00112233445566778899";
+        Assert.Equal(
+            "d1b1637240baa9fa725ca585da5132e97120b6d4c2790911729028666e1f3362",
+            AgentConfigService.ComputeDiscoveryProofForKey(vectorKey, vectorNonce));
+
+        // Rejects short, oversized, or injected challenge nonces
+        Assert.False(AgentConfigService.IsValidChallengeNonce(null));
+        Assert.False(AgentConfigService.IsValidChallengeNonce(""));
+        Assert.False(AgentConfigService.IsValidChallengeNonce("tooshort12345"));
+        Assert.False(AgentConfigService.IsValidChallengeNonce(new string('a', 129)));
+        Assert.False(AgentConfigService.IsValidChallengeNonce("aabbccddeeff0011223344556677889\n"));
+        Assert.Null(cfg.ComputeDiscoveryProof("short"));
+
+        var validNonce = "aabbccddeeff00112233445566778899";
+        var otherNonce = "11223344556677889900aabbccddeeff";
+        var proofA = cfg.ComputeDiscoveryProof(validNonce);
+        var proofB = cfg.ComputeDiscoveryProof(otherNonce);
+
+        Assert.NotNull(proofA);
+        Assert.Equal(64, proofA!.Length);
+        Assert.NotEqual(proofA, proofB);
+        Assert.Equal(AgentConfigService.ComputeDiscoveryProofForKey(proofKey1, validNonce), proofA);
+
+        // Reloading config from disk preserves HostSecret and PairingProofKey
+        var cfgReloaded = new AgentConfigService(_tempDir);
+        Assert.Equal(proofKey1, cfgReloaded.GetPairingProofKey());
+
+        // Regenerating token rotates HostSecret and invalidates previous PairingProofKey
+        cfg.RegenerateToken();
+        var proofKey2 = cfg.GetPairingProofKey();
+        Assert.NotEqual(proofKey1, proofKey2);
+        Assert.NotEqual(proofA, cfg.ComputeDiscoveryProof(validNonce));
     }
 
     [Fact]
@@ -107,6 +156,60 @@ public sealed class SecurityAndServicesTests : IDisposable
         Assert.True(TokenAuthMiddleware.IsAllowedHostHeader("localhost"));
         Assert.True(TokenAuthMiddleware.IsAllowedHostHeader("192.168.1.25"));
         Assert.False(TokenAuthMiddleware.IsAllowedHostHeader("evil.com"));
+    }
+
+    [Fact]
+    public async Task TokenAuthMiddleware_GlobalBruteForceStorm_DoesNotLockOutLegitimateOwner_AndTightensAttackerLockout()
+    {
+        var cfg = new AgentConfigService(_tempDir);
+        var validToken = cfg.GetToken();
+        var nextCalled = 0;
+
+        var middleware = new TokenAuthMiddleware(_ =>
+        {
+            nextCalled++;
+            return Task.CompletedTask;
+        }, cfg);
+
+        // 1. Simulate a multi-IP LAN flood exceeding MaxGlobalFailedAttempts (24): 4 IPs x 7 bad attempts = 28 failures
+        string[] floodIps = ["192.168.0.201", "192.168.0.202", "192.168.0.203", "192.168.0.204"];
+        foreach (var ip in floodIps)
+        {
+            for (int i = 0; i < 7; i++)
+            {
+                var badCtx = CreateHttpContext("GET", "/health", ip, bearerToken: "WRONG1");
+                await middleware.InvokeAsync(badCtx);
+                Assert.True(
+                    badCtx.Response.StatusCode is StatusCodes.Status401Unauthorized or StatusCodes.Status429TooManyRequests);
+            }
+        }
+
+        // 2. HIGH-06 verification: legitimate owner on clean IP with valid Bearer token MUST NOT be DoS'd (must get 200 OK)
+        const string ownerIp = "192.168.0.15";
+        var ownerHealthCtx = CreateHttpContext("GET", "/health", ownerIp, bearerToken: validToken);
+        await middleware.InvokeAsync(ownerHealthCtx);
+        Assert.Equal(StatusCodes.Status200OK, ownerHealthCtx.Response.StatusCode);
+        Assert.Equal(1, nextCalled);
+
+        var ownerActionCtx = CreateHttpContext("POST", "/api/lock", ownerIp, bearerToken: validToken);
+        await middleware.InvokeAsync(ownerActionCtx);
+        Assert.Equal(StatusCodes.Status200OK, ownerActionCtx.Response.StatusCode);
+        Assert.Equal(2, nextCalled);
+
+        // 3. Distributed brute-force defense: during global attack mode, a new attacker IP gets 1-strike lockout
+        const string newAttackerIp = "192.168.0.205";
+        var firstStrikeCtx = CreateHttpContext("POST", "/api/pair/verify", newAttackerIp, bearerToken: "BAD999");
+        await middleware.InvokeAsync(firstStrikeCtx);
+        Assert.Equal(StatusCodes.Status401Unauthorized, firstStrikeCtx.Response.StatusCode);
+
+        var secondStrikeCtx = CreateHttpContext("POST", "/api/pair/verify", newAttackerIp, bearerToken: "BAD888");
+        await middleware.InvokeAsync(secondStrikeCtx);
+        Assert.Equal(StatusCodes.Status429TooManyRequests, secondStrikeCtx.Response.StatusCode);
+
+        // 4. IPv4-mapped IPv6 representation shares the exact same rate-limit bucket
+        var mappedIpv6Ctx = CreateHttpContext("POST", "/api/pair/verify", "::ffff:192.168.0.205", bearerToken: "BAD777");
+        await middleware.InvokeAsync(mappedIpv6Ctx);
+        Assert.Equal(StatusCodes.Status429TooManyRequests, mappedIpv6Ctx.Response.StatusCode);
     }
 
     [Fact]
@@ -180,14 +283,85 @@ public sealed class SecurityAndServicesTests : IDisposable
     public void CorsPolicy_AllowsOnlyLocalhostAndCapacitorOrigins()
     {
         Assert.True(Program.IsTrustedClientOrigin("https://localhost"));
-        Assert.True(Program.IsTrustedClientOrigin("http://localhost"));
         Assert.True(Program.IsTrustedClientOrigin("capacitor://localhost"));
-        Assert.True(Program.IsTrustedClientOrigin("http://localhost:5173"));
-        Assert.True(Program.IsTrustedClientOrigin("http://127.0.0.1:5173"));
+        Assert.True(Program.IsTrustedClientOrigin("ionic://localhost"));
+
+        // MED-08: cleartext http://localhost and arbitrary localhost ports are rejected in Release
+        Assert.False(Program.IsTrustedClientOrigin("http://localhost"));
+        Assert.False(Program.IsTrustedClientOrigin("http://localhost:5173"));
+        Assert.False(Program.IsTrustedClientOrigin("http://127.0.0.1:5173"));
+        Assert.False(Program.IsTrustedClientOrigin("http://localhost:3000"));
+        Assert.False(Program.IsTrustedClientOrigin("https://localhost:8443"));
+
+        // Vite dev server is allowed strictly when allowDevOrigins is enabled (DEBUG builds)
+        Assert.True(Program.IsTrustedClientOrigin("http://localhost:5173", allowDevOrigins: true));
+        Assert.True(Program.IsTrustedClientOrigin("http://127.0.0.1:5173", allowDevOrigins: true));
+        Assert.False(Program.IsTrustedClientOrigin("http://localhost:3000", allowDevOrigins: true));
 
         Assert.False(Program.IsTrustedClientOrigin("https://evil.example.com"));
         Assert.False(Program.IsTrustedClientOrigin("http://localhost.evil.com"));
         Assert.False(Program.IsTrustedClientOrigin(null));
+    }
+
+    [Fact]
+    public async Task Program_And_PairingForm_DetectKestrelPortConflict_AndNeverReportOnlineWhenBindFails()
+    {
+        // Occupy a real local TCP port so Kestrel fails to bind
+        using var blocker = new TcpListener(IPAddress.Any, 0);
+        blocker.Start();
+        int occupiedPort = ((IPEndPoint)blocker.LocalEndpoint).Port;
+
+        var conflictBuilder = WebApplication.CreateBuilder();
+        conflictBuilder.WebHost.ConfigureKestrel(k => k.ListenAnyIP(occupiedPort));
+        await using var conflictApp = conflictBuilder.Build();
+
+        var failedStartup = await Program.TryStartServerAsync(
+            ct => conflictApp.StartAsync(ct),
+            occupiedPort,
+            CancellationToken.None);
+
+        Assert.False(failedStartup.IsListening);
+        Assert.True(failedStartup.IsPortInUse);
+        Assert.NotNull(failedStartup.UserMessage);
+        Assert.Contains(occupiedPort.ToString(), failedStartup.UserMessage);
+
+        // Verify healthy Kestrel bind reports IsListening = true
+        var healthyBuilder = WebApplication.CreateBuilder();
+        healthyBuilder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0));
+        await using var healthyApp = healthyBuilder.Build();
+
+        var okStartup = await Program.TryStartServerAsync(
+            ct => healthyApp.StartAsync(ct),
+            0,
+            CancellationToken.None);
+        try
+        {
+            Assert.True(okStartup.IsListening);
+            Assert.False(okStartup.IsPortInUse);
+            Assert.Null(okStartup.UserMessage);
+        }
+        finally
+        {
+            await healthyApp.StopAsync();
+        }
+
+        // Verify PairingForm never displays "En línea" when server bind failed
+        var cfg = new AgentConfigService(_tempDir);
+        using var icon = AppIconFactory.CreateTrayIcon();
+        using var form = new PairingForm(
+            cfg,
+            icon,
+            isServerOnline: failedStartup.IsListening,
+            serverErrorMessage: failedStartup.UserMessage);
+
+        Assert.False(form.IsServerOnline);
+        Assert.DoesNotContain("En línea", form.StatusBadgeText, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(cfg.GetPort().ToString(), form.StatusBadgeText);
+
+        // Restoring online status updates badge back to "En línea"
+        form.SetServerStatus(true, null);
+        Assert.True(form.IsServerOnline);
+        Assert.Contains("En línea", form.StatusBadgeText);
     }
 
     [Fact]
@@ -403,6 +577,23 @@ public sealed class SecurityAndServicesTests : IDisposable
         Assert.True(RemoteDesktopService.AreFramesIdentical(frameA, frameASame));
         Assert.False(RemoteDesktopService.AreFramesIdentical(frameA, frameChanged));
         Assert.False(RemoteDesktopService.AreFramesIdentical(ReadOnlySpan<byte>.Empty, frameA));
+    }
+
+    [Fact]
+    public void TlsCertificateService_GeneratesPersistsAndReloadsSameSha256Fingerprint()
+    {
+        var tlsDir = Path.Combine(_tempDir, "tls");
+        string fp1;
+        using (var svc1 = new TlsCertificateService(tlsDir))
+        {
+            Assert.True(svc1.Certificate.HasPrivateKey);
+            Assert.Equal(64, svc1.FingerprintSha256.Length);
+            Assert.True(svc1.Certificate.NotAfter > DateTime.UtcNow.AddYears(5));
+            fp1 = svc1.FingerprintSha256;
+        }
+
+        using var svc2 = new TlsCertificateService(tlsDir);
+        Assert.Equal(fp1, svc2.FingerprintSha256);
     }
 
     private static DefaultHttpContext CreateHttpContext(

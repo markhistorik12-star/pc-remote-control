@@ -10,6 +10,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
@@ -48,10 +50,11 @@ jobs:
         working-directory: ./producto/mobile
         run: npm ci
 
-      - name: Run linter and unit tests
+      - name: Run linter, typecheck, and unit tests
         working-directory: ./producto/mobile
         run: |
           npm run lint
+          npx tsc -b --noEmit
           npm test
 
       - name: Build web assets
@@ -62,31 +65,86 @@ jobs:
         working-directory: ./producto/mobile
         run: npx cap sync android
 
-      - name: Configure release signing
-        if: env.KEYSTORE_BASE64 != ''
+      - name: Configure release signing (fail-closed)
         working-directory: ./producto/mobile/android
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          printf '%s' "$KEYSTORE_BASE64" | base64 -d > app/release.keystore
-          cat > keystore.properties <<EOF
-          storeFile=release.keystore
-          storePassword=${KEYSTORE_PASSWORD}
-          keyAlias=${KEY_ALIAS:-pcremote}
-          keyPassword=${KEY_PASSWORD}
-          EOF
         shell: bash
+        run: |
+          set -euo pipefail
+
+          missing=()
+          [ -z "${KEYSTORE_BASE64:-}" ] && missing+=("KEYSTORE_BASE64")
+          [ -z "${KEYSTORE_PASSWORD:-}" ] && missing+=("KEYSTORE_PASSWORD")
+          [ -z "${KEY_PASSWORD:-}" ] && missing+=("KEY_PASSWORD")
+
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required Android release signing secret(s): ${missing[*]}. Refusing to build an unsigned or debug-signed Release APK."
+            exit 1
+          fi
+
+          resolved_alias="${KEY_ALIAS:-pcremote}"
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > app/release.keystore
+
+          if [ ! -s app/release.keystore ]; then
+            echo "::error::Decoded app/release.keystore is empty."
+            exit 1
+          fi
+
+          # Fail fast if keystore is corrupted, password is wrong, or alias does not exist.
+          keytool -list \
+            -keystore app/release.keystore \
+            -storepass "$KEYSTORE_PASSWORD" \
+            -alias "$resolved_alias" >/dev/null
 
       - name: Build Release APK
         working-directory: ./producto/mobile/android
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: ./gradlew assembleRelease
+
+      - name: Verify Release APK signature (block debug certificates)
+        working-directory: ./producto/mobile/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk_path="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$apk_path" ]; then
+            echo "::error::Expected signed release APK at $apk_path, but it was not produced."
+            exit 1
+          fi
+
+          apksigner_bin="$(ls -1 "${ANDROID_HOME}/build-tools"/*/apksigner | sort -V | tail -n 1)"
+          if [ -z "$apksigner_bin" ] || [ ! -x "$apksigner_bin" ]; then
+            echo "::error::apksigner not found under ${ANDROID_HOME}/build-tools."
+            exit 1
+          fi
+
+          cert_info="$("$apksigner_bin" verify --verbose --print-certs "$apk_path")"
+          echo "$cert_info"
+
+          if printf '%s\n' "$cert_info" | grep -qi "CN=Android Debug"; then
+            echo "::error::SECURITY BLOCK (HIGH-05): Release APK is signed with the public Android Debug certificate!"
+            exit 1
+          fi
+
+          sha256sum "$apk_path"
+
+      - name: Clean up signing credentials
+        if: always()
+        working-directory: ./producto/mobile/android
+        shell: bash
+        run: rm -f app/release.keystore keystore.properties
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-Product-apk
-          path: producto/mobile/android/app/build/outputs/apk/release/*.apk
+          path: producto/mobile/android/app/build/outputs/apk/release/app-release.apk
           retention-days: 30

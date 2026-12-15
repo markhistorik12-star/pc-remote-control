@@ -76,7 +76,7 @@ describe('DesktopViewerModal (Interactive Remote Desktop)', () => {
 
     expect(MockWebSocket.instances).toHaveLength(1);
     const ws = MockWebSocket.instances[0];
-    expect(ws.url).toContain('ws://192.168.0.10:5050/api/desktop/ws?token=ABC234');
+    expect(ws.url).toContain('wss://192.168.0.10:5050/api/desktop/ws?token=ABC234');
     expect(ws.url).toContain('fps=60');
 
     // Renders on accelerated <canvas>

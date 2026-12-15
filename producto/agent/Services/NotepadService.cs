@@ -4,10 +4,21 @@ using System.Text;
 
 namespace PCRemote.Agent.Services;
 
+public sealed record NotepadProcessSnapshot(int Pid, DateTime? StartTimeUtc, string MainWindowTitle);
+
+public interface INotepadProcessController
+{
+    (int Pid, DateTime? StartTimeUtc)? StartNotepad(string filePath);
+    IReadOnlyList<NotepadProcessSnapshot> ListNotepadProcesses();
+    bool TryTerminateNotepad(int pid);
+}
+
 public class NotepadService
 {
     private const int MaxContentLength = 2 * 1024 * 1024; // 2 MB
     private const int SW_RESTORE = 9;
+    private const string DraftBaseName = "borrador_bloc_de_notas";
+    private const string DraftFileName = DraftBaseName + ".txt";
 
     private static readonly HashSet<string> ReservedDosNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -20,8 +31,10 @@ public class NotepadService
     private readonly string _documentsNotesDir;
     private readonly string _draftFilePath;
     private readonly bool _launchGuiProcess;
+    private readonly INotepadProcessController _processController;
     private readonly object _procLock = new();
     private int? _draftNotepadPid;
+    private DateTime? _draftNotepadStartUtc;
 
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -33,7 +46,7 @@ public class NotepadService
     private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
     public NotepadService()
-        : this(null, null, null, launchGuiProcess: true)
+        : this(null, null, null, launchGuiProcess: true, processController: null)
     {
     }
 
@@ -41,7 +54,8 @@ public class NotepadService
         string? customDesktopDir,
         string? customDocumentsNotesDir,
         string? customDraftDir,
-        bool launchGuiProcess = true)
+        bool launchGuiProcess = true,
+        INotepadProcessController? processController = null)
     {
         _desktopDir = !string.IsNullOrWhiteSpace(customDesktopDir)
             ? customDesktopDir
@@ -60,8 +74,9 @@ public class NotepadService
                 "PCRemoteHub");
 
         Directory.CreateDirectory(draftDir);
-        _draftFilePath = Path.Combine(draftDir, "borrador_bloc_de_notas.txt");
+        _draftFilePath = Path.Combine(draftDir, DraftFileName);
         _launchGuiProcess = launchGuiProcess;
+        _processController = processController ?? new Win32NotepadProcessController();
     }
 
     public static string SanitizeTxtFileName(string? rawName)
@@ -149,30 +164,74 @@ public class NotepadService
             }
 
             var safeFileName = SanitizeTxtFileName(fileName);
-            var fullPath = Path.GetFullPath(Path.Combine(fullBaseDir, safeFileName));
-
-            if (!fullPath.StartsWith(fullBaseDir, StringComparison.OrdinalIgnoreCase))
+            var (savedFileName, fullPath) = CreateUniqueNoteFileAtomically(fullBaseDir, safeFileName, text);
+            if (savedFileName is null || fullPath is null)
             {
                 return (false, "Nombre de archivo no permitido.", null);
             }
 
-            File.WriteAllText(fullPath, text, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-
             CleanupDraftFile();
-            CloseTrackedDraftProcess();
-
-            if (_launchGuiProcess && openInNotepad)
+            if (_launchGuiProcess)
             {
-                LaunchNotepadWithFile(fullPath, trackAsDraft: false);
+                CloseTrackedDraftProcess();
+                if (openInNotepad)
+                {
+                    LaunchNotepadWithFile(fullPath, trackAsDraft: false);
+                }
             }
 
             var folderLabel = useDocs ? "Documentos\\Notas PC Remote" : "Escritorio";
-            return (true, $"Guardado en {folderLabel}: {safeFileName}", fullPath);
+            return (true, $"Guardado en {folderLabel}: {savedFileName}", fullPath);
         }
         catch (Exception ex)
         {
             return (false, $"No se pudo guardar el archivo: {ex.Message}", null);
         }
+    }
+
+    private static (string? SavedFileName, string? FullPath) CreateUniqueNoteFileAtomically(
+        string fullBaseDir,
+        string safeFileName,
+        string text)
+    {
+        var stem = Path.GetFileNameWithoutExtension(safeFileName);
+        var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+        for (var attempt = 0; attempt <= 1000; attempt++)
+        {
+            var candidateName = attempt switch
+            {
+                0 => safeFileName,
+                < 1000 => $"{stem} ({attempt}).txt",
+                _ => $"{stem}_{Guid.NewGuid().ToString("N")[..8]}.txt"
+            };
+
+            var candidatePath = Path.GetFullPath(Path.Combine(fullBaseDir, candidateName));
+            if (!candidatePath.StartsWith(fullBaseDir, StringComparison.OrdinalIgnoreCase))
+            {
+                return (null, null);
+            }
+
+            if (File.Exists(candidatePath))
+            {
+                continue;
+            }
+
+            try
+            {
+                using var fs = new FileStream(candidatePath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                using var writer = new StreamWriter(fs, utf8NoBom);
+                writer.Write(text);
+                writer.Flush();
+                return (candidateName, candidatePath);
+            }
+            catch (IOException) when (File.Exists(candidatePath))
+            {
+                // Another process created the file concurrently; try next numbered suffix
+            }
+        }
+
+        throw new IOException("No se pudo generar un nombre de archivo único.");
     }
 
     public (bool Success, string Message) WritePreview(string? content)
@@ -211,7 +270,6 @@ public class NotepadService
             if (_launchGuiProcess)
             {
                 CloseTrackedDraftProcess();
-                CloseAllNotepadProcesses();
             }
 
             return (true, "Nota descartada y Bloc de notas cerrado");
@@ -239,98 +297,166 @@ public class NotepadService
 
     private void LaunchNotepadWithFile(string filePath, bool trackAsDraft)
     {
-        var psi = new ProcessStartInfo
-        {
-            FileName = "notepad.exe",
-            UseShellExecute = false
-        };
-        psi.ArgumentList.Add(filePath);
-
-        var proc = Process.Start(psi);
-        if (proc is null) return;
-
-        if (trackAsDraft)
+        var started = _processController.StartNotepad(filePath);
+        if (trackAsDraft && started is not null)
         {
             lock (_procLock)
             {
-                _draftNotepadPid = proc.Id;
+                _draftNotepadPid = started.Value.Pid;
+                _draftNotepadStartUtc = started.Value.StartTimeUtc;
             }
         }
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(220);
-                proc.Refresh();
-                if (!proc.HasExited && proc.MainWindowHandle != IntPtr.Zero)
-                {
-                    if (IsIconic(proc.MainWindowHandle))
-                    {
-                        ShowWindow(proc.MainWindowHandle, SW_RESTORE);
-                    }
-                    SetForegroundWindow(proc.MainWindowHandle);
-                }
-            }
-            catch
-            {
-                // Ignore window focus errors
-            }
-            finally
-            {
-                proc.Dispose();
-            }
-        });
     }
 
     private void CloseTrackedDraftProcess()
     {
         int? pid;
+        DateTime? startUtc;
         lock (_procLock)
         {
             pid = _draftNotepadPid;
+            startUtc = _draftNotepadStartUtc;
             _draftNotepadPid = null;
+            _draftNotepadStartUtc = null;
         }
 
-        if (pid is null) return;
-
-        try
+        var runningNotepads = _processController.ListNotepadProcesses();
+        foreach (var snap in runningNotepads)
         {
-            using var proc = Process.GetProcessById(pid.Value);
-            if (!proc.HasExited && proc.ProcessName.Contains("notepad", StringComparison.OrdinalIgnoreCase))
+            var isTrackedDraft =
+                pid.HasValue &&
+                snap.Pid == pid.Value &&
+                startUtc.HasValue &&
+                snap.StartTimeUtc.HasValue &&
+                Math.Abs((snap.StartTimeUtc.Value - startUtc.Value).TotalSeconds) < 2.0;
+
+            var isOrphanDraftWindow =
+                !string.IsNullOrWhiteSpace(snap.MainWindowTitle) &&
+                snap.MainWindowTitle.Contains(DraftBaseName, StringComparison.OrdinalIgnoreCase);
+
+            if (isTrackedDraft || isOrphanDraftWindow)
             {
-                proc.Kill(entireProcessTree: true);
+                _processController.TryTerminateNotepad(snap.Pid);
             }
-        }
-        catch
-        {
-            // Already exited
         }
     }
 
-    private static void CloseAllNotepadProcesses()
+    private sealed class Win32NotepadProcessController : INotepadProcessController
     {
-        var procs = Process.GetProcessesByName("notepad");
-        try
+        public (int Pid, DateTime? StartTimeUtc)? StartNotepad(string filePath)
         {
-            foreach (var proc in procs)
+            var psi = new ProcessStartInfo
+            {
+                FileName = "notepad.exe",
+                UseShellExecute = false
+            };
+            psi.ArgumentList.Add(filePath);
+
+            var proc = Process.Start(psi);
+            if (proc is null) return null;
+
+            var pid = proc.Id;
+            var startUtc = TryGetStartTimeUtc(proc);
+
+            _ = Task.Run(async () =>
             {
                 try
                 {
-                    if (!proc.HasExited)
+                    await Task.Delay(220);
+                    proc.Refresh();
+                    if (!proc.HasExited && proc.MainWindowHandle != IntPtr.Zero)
                     {
-                        proc.Kill(entireProcessTree: true);
+                        if (IsIconic(proc.MainWindowHandle))
+                        {
+                            ShowWindow(proc.MainWindowHandle, SW_RESTORE);
+                        }
+                        SetForegroundWindow(proc.MainWindowHandle);
                     }
                 }
                 catch
                 {
-                    // Ignore access errors
+                    // Ignore window focus errors
+                }
+                finally
+                {
+                    proc.Dispose();
+                }
+            });
+
+            return (pid, startUtc);
+        }
+
+        public IReadOnlyList<NotepadProcessSnapshot> ListNotepadProcesses()
+        {
+            var procs = Process.GetProcessesByName("notepad");
+            var snapshots = new List<NotepadProcessSnapshot>(procs.Length);
+            try
+            {
+                foreach (var proc in procs)
+                {
+                    try
+                    {
+                        if (proc.HasExited) continue;
+                        snapshots.Add(new NotepadProcessSnapshot(
+                            proc.Id,
+                            TryGetStartTimeUtc(proc),
+                            TryGetMainWindowTitle(proc)));
+                    }
+                    catch
+                    {
+                        // Process exited or inaccessible while inspecting
+                    }
                 }
             }
+            finally
+            {
+                foreach (var proc in procs) proc.Dispose();
+            }
+
+            return snapshots;
         }
-        finally
+
+        public bool TryTerminateNotepad(int pid)
         {
-            foreach (var proc in procs) proc.Dispose();
+            try
+            {
+                using var proc = Process.GetProcessById(pid);
+                if (!proc.HasExited && proc.ProcessName.Contains("notepad", StringComparison.OrdinalIgnoreCase))
+                {
+                    proc.Kill(entireProcessTree: true);
+                    return true;
+                }
+            }
+            catch
+            {
+                // Already exited or inaccessible
+            }
+
+            return false;
+        }
+
+        private static DateTime? TryGetStartTimeUtc(Process proc)
+        {
+            try
+            {
+                return proc.StartTime.ToUniversalTime();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string TryGetMainWindowTitle(Process proc)
+        {
+            try
+            {
+                return proc.MainWindowTitle ?? "";
+            }
+            catch
+            {
+                return "";
+            }
         }
     }
 }

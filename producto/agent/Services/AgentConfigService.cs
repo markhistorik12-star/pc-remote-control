@@ -99,9 +99,19 @@ public class AgentConfigService
                 var parsed = JsonSerializer.Deserialize<AgentConfigData>(json);
                 if (parsed != null)
                 {
+                    var needsSave = false;
                     if (string.IsNullOrWhiteSpace(parsed.Token))
                     {
                         parsed.Token = GenerateSecureToken();
+                        needsSave = true;
+                    }
+                    if (string.IsNullOrWhiteSpace(parsed.HostSecret))
+                    {
+                        parsed.HostSecret = GenerateHostSecret();
+                        needsSave = true;
+                    }
+                    if (needsSave)
+                    {
                         SaveInternal(parsed);
                     }
                     if (parsed.Port <= 0) parsed.Port = 5050;
@@ -117,6 +127,7 @@ public class AgentConfigService
         var fresh = new AgentConfigData
         {
             Token = GenerateSecureToken(),
+            HostSecret = GenerateHostSecret(),
             Port = 5050,
             InitializedApps = false,
             SelectedApps = []
@@ -167,11 +178,71 @@ public class AgentConfigService
         {
             newToken = GenerateSecureToken();
             _data.Token = newToken;
+            _data.HostSecret = GenerateHostSecret();
             SaveInternal(_data);
         }
         ConfigChanged?.Invoke();
         return newToken;
     }
+
+    public string GetPairingProofKey()
+    {
+        string hostSecret;
+        string token;
+        lock (_lock)
+        {
+            if (string.IsNullOrWhiteSpace(_data.HostSecret))
+            {
+                _data.HostSecret = GenerateHostSecret();
+                SaveInternal(_data);
+            }
+            hostSecret = _data.HostSecret.Trim();
+            token = (_data.Token ?? "").Trim().ToUpperInvariant();
+        }
+
+        var keyBytes = Encoding.UTF8.GetBytes(hostSecret);
+        var msgBytes = Encoding.UTF8.GetBytes($"pcremote-dhcp-proof-v1:{token}");
+        var derived = HMACSHA256.HashData(keyBytes, msgBytes);
+        return Convert.ToHexString(derived).ToLowerInvariant();
+    }
+
+    public static bool IsValidChallengeNonce(string? nonce)
+    {
+        if (string.IsNullOrWhiteSpace(nonce)) return false;
+        if (nonce.Length < 32 || nonce.Length > 128) return false;
+        foreach (var ch in nonce)
+        {
+            if (!char.IsAsciiLetterOrDigit(ch) && ch != '-' && ch != '_')
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static string? ComputeDiscoveryProofForKey(string? proofKey, string? clientNonce)
+    {
+        if (string.IsNullOrWhiteSpace(proofKey) || !IsValidChallengeNonce(clientNonce))
+        {
+            return null;
+        }
+
+        var cleanKey = proofKey.Trim().ToLowerInvariant();
+        if (cleanKey.Length != 64 || !cleanKey.All(Uri.IsHexDigit))
+        {
+            return null;
+        }
+
+        var keyBytes = Encoding.UTF8.GetBytes(cleanKey);
+        var msgBytes = Encoding.UTF8.GetBytes($"pcremote-server-auth-v1:{clientNonce}");
+        var mac = HMACSHA256.HashData(keyBytes, msgBytes);
+        return Convert.ToHexString(mac).ToLowerInvariant();
+    }
+
+    public string? ComputeDiscoveryProof(string? clientNonce) =>
+        IsValidChallengeNonce(clientNonce)
+            ? ComputeDiscoveryProofForKey(GetPairingProofKey(), clientNonce)
+            : null;
 
     public bool HasInitializedApps()
     {
@@ -316,5 +387,12 @@ public class AgentConfigService
             result[i] = chars[bytes[i] % chars.Length];
         }
         return new string(result);
+    }
+
+    private static string GenerateHostSecret()
+    {
+        Span<byte> bytes = stackalloc byte[32];
+        RandomNumberGenerator.Fill(bytes);
+        return Convert.ToHexString(bytes).ToLowerInvariant();
     }
 }

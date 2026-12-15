@@ -1,6 +1,10 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Authentication;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -11,6 +15,13 @@ using PCRemote.Agent.Services;
 using PCRemote.Agent.Tray;
 
 namespace PCRemote.Agent;
+
+public sealed record ServerStartupResult(
+    bool IsListening,
+    int Port,
+    bool IsPortInUse,
+    string? UserMessage
+);
 
 public static class Program
 {
@@ -71,6 +82,7 @@ public static class Program
         try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
 
         var configService = new AgentConfigService();
+        using var tlsService = new TlsCertificateService();
         var appsService = new InstalledAppsService(configService);
         var processService = new ProcessControlService(appsService);
         var browserService = new UniversalBrowserService(appsService);
@@ -89,6 +101,13 @@ public static class Program
         builder.WebHost.ConfigureKestrel(k =>
         {
             k.Limits.MaxRequestBodySize = FileTransferService.MaxUploadBytes + (4 * 1024 * 1024);
+            k.ListenAnyIP(configService.GetPort(), listenOptions =>
+            {
+                listenOptions.UseHttps(tlsService.Certificate, httpsOptions =>
+                {
+                    httpsOptions.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+                });
+            });
         });
         builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(o =>
         {
@@ -96,6 +115,7 @@ public static class Program
         });
 
         builder.Services.AddSingleton(configService);
+        builder.Services.AddSingleton(tlsService);
         builder.Services.AddSingleton(appsService);
         builder.Services.AddSingleton(processService);
         builder.Services.AddSingleton(browserService);
@@ -104,11 +124,16 @@ public static class Program
         builder.Services.AddSingleton(desktopService);
         builder.Services.AddSingleton(fileTransferService);
 
+#if DEBUG
+        const bool allowDevOrigins = true;
+#else
+        const bool allowDevOrigins = false;
+#endif
         builder.Services.AddCors(options =>
         {
             options.AddDefaultPolicy(policy =>
                 policy
-                    .SetIsOriginAllowed(IsTrustedClientOrigin)
+                    .SetIsOriginAllowed(origin => IsTrustedClientOrigin(origin, allowDevOrigins))
                     .AllowAnyMethod()
                     .AllowAnyHeader());
         });
@@ -121,36 +146,46 @@ public static class Program
         });
         webApp.UseMiddleware<TokenAuthMiddleware>();
         webApp.MapAgentEndpoints();
-        webApp.Urls.Add($"http://0.0.0.0:{configService.GetPort()}");
 
         using var cts = new CancellationTokenSource();
 
-        // Start Kestrel HTTP server in background
-        var serverTask = webApp.StartAsync(cts.Token);
+        // Start Kestrel HTTPS/WSS server and verify socket bind before reporting online status
+        var port = configService.GetPort();
+        var startupResult = TryStartServerAsync(ct => webApp.StartAsync(ct), port, cts.Token)
+            .GetAwaiter()
+            .GetResult();
 
         // Background memory optimizer (runs 1.5s after start and every 3 minutes)
-        _ = Task.Run(async () =>
+        if (startupResult.IsListening)
         {
-            try
+            _ = Task.Run(async () =>
             {
-                await Task.Delay(1500, cts.Token);
-                appsService.TrimIconCache();
-                TrimMemory();
-                using var timer = new PeriodicTimer(TimeSpan.FromMinutes(3));
-                while (await timer.WaitForNextTickAsync(cts.Token))
+                try
                 {
+                    await Task.Delay(1500, cts.Token);
                     appsService.TrimIconCache();
                     TrimMemory();
+                    using var timer = new PeriodicTimer(TimeSpan.FromMinutes(3));
+                    while (await timer.WaitForNextTickAsync(cts.Token))
+                    {
+                        appsService.TrimIconCache();
+                        TrimMemory();
+                    }
                 }
-            }
-            catch (OperationCanceledException)
-            {
-            }
-        });
+                catch (OperationCanceledException)
+                {
+                }
+            });
+        }
 
         if (headless)
         {
-            serverTask.GetAwaiter().GetResult();
+            if (!startupResult.IsListening)
+            {
+                Console.Error.WriteLine(startupResult.UserMessage);
+                Environment.ExitCode = 1;
+                return;
+            }
             webApp.WaitForShutdownAsync(cts.Token).GetAwaiter().GetResult();
             return;
         }
@@ -163,42 +198,145 @@ public static class Program
 
         using var trayContext = new TrayApplicationContext(
             configService,
+            tlsService.FingerprintSha256,
             showEvent,
             cts.Token,
-            showQrOnStart,
-            () =>
+            showOnStartup: showQrOnStart || !startupResult.IsListening,
+            onShutdownRequested: () =>
             {
                 try { cts.Cancel(); } catch (ObjectDisposedException) { }
-            });
+            },
+            isServerOnline: startupResult.IsListening,
+            serverErrorMessage: startupResult.UserMessage);
 
         System.Windows.Forms.Application.Run(trayContext);
 
-        try
+        if (startupResult.IsListening)
         {
-            webApp.StopAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
-        }
-        catch
-        {
-            // Ignore shutdown timeout
+            try
+            {
+                webApp.StopAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+            }
+            catch
+            {
+                // Ignore shutdown timeout
+            }
         }
     }
 
-    public static bool IsTrustedClientOrigin(string? origin)
+    public static bool IsTrustedClientOrigin(string? origin, bool allowDevOrigins = false)
     {
         if (string.IsNullOrWhiteSpace(origin)) return false;
-        if (origin.Equals("capacitor://localhost", StringComparison.OrdinalIgnoreCase) ||
-            origin.Equals("ionic://localhost", StringComparison.OrdinalIgnoreCase))
+        var trimmed = origin.Trim();
+
+        // Production: strictly allow only Capacitor WebView HTTPS / native schemes (no arbitrary localhost ports)
+        if (trimmed.Equals("https://localhost", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("capacitor://localhost", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("ionic://localhost", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
-        if (Uri.TryCreate(origin, UriKind.Absolute, out var uri) &&
-            (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+        // Local Vite dev server is permitted strictly in DEBUG builds
+        if (allowDevOrigins &&
+            (trimmed.Equals("http://localhost:5173", StringComparison.OrdinalIgnoreCase) ||
+             trimmed.Equals("http://127.0.0.1:5173", StringComparison.Ordinal)))
         {
-            return uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
-                   uri.Host.Equals("127.0.0.1", StringComparison.Ordinal);
+            return true;
         }
 
         return false;
+    }
+
+    public static async Task<ServerStartupResult> TryStartServerAsync(
+        Func<CancellationToken, Task> startAction,
+        int port,
+        CancellationToken ct)
+    {
+        if (port > 0 && !IsIpv4PortExclusivelyAvailable(port))
+        {
+            return new ServerStartupResult(
+                IsListening: false,
+                Port: port,
+                IsPortInUse: true,
+                UserMessage: $"El puerto TCP {port} ya está ocupado por otra aplicación. Cierra ese programa y reinicia PC Remote Hub.");
+        }
+
+        try
+        {
+            await startAction(ct).ConfigureAwait(false);
+            return new ServerStartupResult(true, port, false, null);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return new ServerStartupResult(false, port, false, "Inicio del servidor cancelado.");
+        }
+        catch (Exception ex)
+        {
+            var isPortConflict = IsAddressInUseException(ex);
+            var msg = isPortConflict
+                ? $"El puerto TCP {port} ya está ocupado por otra aplicación. Cierra ese programa y reinicia PC Remote Hub."
+                : $"No se pudo iniciar el servidor local en el puerto {port}: {UnwrapExceptionMessage(ex)}";
+            return new ServerStartupResult(false, port, isPortConflict, msg);
+        }
+    }
+
+    private static bool IsIpv4PortExclusivelyAvailable(int port)
+    {
+        try
+        {
+            using var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+            {
+                ExclusiveAddressUse = true
+            };
+            probe.Bind(new IPEndPoint(IPAddress.Any, port));
+            return true;
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode is SocketError.AddressAlreadyInUse or SocketError.AccessDenied)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsAddressInUseException(Exception ex)
+    {
+        var pending = new Stack<Exception>();
+        pending.Push(ex);
+
+        while (pending.Count > 0)
+        {
+            var cur = pending.Pop();
+            if (cur is AddressInUseException ||
+                cur is SocketException { SocketErrorCode: SocketError.AddressAlreadyInUse } ||
+                cur.Message.Contains("address already in use", StringComparison.OrdinalIgnoreCase) ||
+                cur.Message.Contains("solo se permite un uso", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (cur is AggregateException agg)
+            {
+                foreach (var inner in agg.InnerExceptions)
+                {
+                    pending.Push(inner);
+                }
+            }
+            else if (cur.InnerException != null)
+            {
+                pending.Push(cur.InnerException);
+            }
+        }
+
+        return false;
+    }
+
+    private static string UnwrapExceptionMessage(Exception ex)
+    {
+        var cur = ex;
+        while (cur is AggregateException { InnerException: not null } && cur.InnerException != null)
+        {
+            cur = cur.InnerException;
+        }
+        return cur.Message;
     }
 }

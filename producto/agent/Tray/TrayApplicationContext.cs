@@ -7,6 +7,7 @@ namespace PCRemote.Agent.Tray;
 public class TrayApplicationContext : ApplicationContext
 {
     private readonly AgentConfigService _config;
+    private readonly string _certFingerprint;
     private readonly Icon _appIcon;
     private readonly NotifyIcon _notifyIcon;
     private readonly ContextMenuStrip _menu;
@@ -19,18 +20,26 @@ public class TrayApplicationContext : ApplicationContext
     private UpdateDialog? _updateDialog;
     private UpdateInfo? _latestUpdate;
     private string? _lastNotifiedVersion;
+    private readonly bool _isServerOnline;
+    private readonly string? _serverErrorMessage;
     private readonly Action _onShutdownRequested;
 
     public TrayApplicationContext(
         AgentConfigService config,
+        string certFingerprint,
         EventWaitHandle showEvent,
         CancellationToken shutdownToken,
         bool showOnStartup,
-        Action onShutdownRequested)
+        Action onShutdownRequested,
+        bool isServerOnline = true,
+        string? serverErrorMessage = null)
     {
         _config = config;
+        _certFingerprint = certFingerprint;
         _shutdownToken = shutdownToken;
         _onShutdownRequested = onShutdownRequested;
+        _isServerOnline = isServerOnline;
+        _serverErrorMessage = serverErrorMessage;
         _uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         _appIcon = AppIconFactory.CreateTrayIcon();
 
@@ -71,7 +80,9 @@ public class TrayApplicationContext : ApplicationContext
         _notifyIcon = new NotifyIcon
         {
             Icon = _appIcon,
-            Text = $"PC Remote Hub v{UpdateService.CurrentVersion} ({AgentConfigService.GetPrimaryLanIp()}:{_config.GetPort()})",
+            Text = _isServerOnline
+                ? $"PC Remote Hub v{UpdateService.CurrentVersion} ({AgentConfigService.GetPrimaryLanIp()}:{_config.GetPort()})"
+                : $"PC Remote Hub v{UpdateService.CurrentVersion} — Error puerto {_config.GetPort()}",
             ContextMenuStrip = _menu,
             Visible = true
         };
@@ -84,7 +95,11 @@ public class TrayApplicationContext : ApplicationContext
         };
         _notifyIcon.BalloonTipClicked += (_, _) =>
         {
-            if (_latestUpdate is { UpdateAvailable: true })
+            if (!_isServerOnline)
+            {
+                ShowPairingWindow();
+            }
+            else if (_latestUpdate is { UpdateAvailable: true })
             {
                 ShowUpdateDialog(_latestUpdate);
             }
@@ -133,6 +148,18 @@ public class TrayApplicationContext : ApplicationContext
                 // Ignore transient network failures
             }
         });
+
+        if (!_isServerOnline)
+        {
+            _uiContext.Post(_ =>
+            {
+                _notifyIcon.ShowBalloonTip(
+                    10000,
+                    $"PC Remote Hub — Error en puerto {_config.GetPort()}",
+                    _serverErrorMessage ?? $"No se pudo iniciar el servidor en el puerto {_config.GetPort()}.",
+                    ToolTipIcon.Error);
+            }, null);
+        }
 
         if (showOnStartup)
         {
@@ -221,8 +248,11 @@ public class TrayApplicationContext : ApplicationContext
             _pairingForm = new PairingForm(
                 _config,
                 _appIcon,
+                certFingerprint: _certFingerprint,
                 onOpenUpdate: () => _ = CheckForUpdatesInteractiveAsync(),
-                availableUpdate: _latestUpdate);
+                availableUpdate: _latestUpdate,
+                isServerOnline: _isServerOnline,
+                serverErrorMessage: _serverErrorMessage);
             _pairingForm.FormClosed += (_, _) =>
             {
                 _pairingForm?.Dispose();

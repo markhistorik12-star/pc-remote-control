@@ -66,7 +66,28 @@ internal static class Program
 
         if (args.Any(a => a.Equals("--update", StringComparison.OrdinalIgnoreCase)))
         {
-            PerformInstall(enableFirewall: false, enableAutoStart: true, launchAfter: true, null);
+            try
+            {
+                PerformInstall(enableFirewall: false, enableAutoStart: true, launchAfter: true, null);
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    var logDir = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "PCRemoteHub");
+                    Directory.CreateDirectory(logDir);
+                    File.WriteAllText(Path.Combine(logDir, "update-error.log"), $"[{DateTime.Now:O}] {ex}");
+                }
+                catch { }
+
+                MessageBox.Show(
+                    $"No se pudo completar la actualización automática:\n{ex.Message}",
+                    "Error al actualizar PC Remote Hub",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            }
             return;
         }
 
@@ -85,42 +106,54 @@ internal static class Program
         Directory.CreateDirectory(installDir);
 
         onProgress?.Invoke(15, "Cerrando instancias previas...");
-        foreach (var proc in Process.GetProcessesByName("PCRemote.Agent"))
-        {
-            try
-            {
-                proc.Kill(entireProcessTree: true);
-                proc.WaitForExit(3000);
-            }
-            catch { }
-            finally { proc.Dispose(); }
-        }
+        StopRunningAgentProcesses();
 
         onProgress?.Invoke(45, "Extrayendo PC Remote Hub...");
         var targetExe = Path.Combine(installDir, "PCRemote.Agent.exe");
+        var stagingExe = Path.Combine(installDir, "PCRemote.Agent.exe.new");
+        var backupOldExe = Path.Combine(installDir, "PCRemote.Agent.exe.old");
+
         using (var resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("PCRemote.Agent.exe.gz"))
         {
             if (resStream is null)
                 throw new InvalidOperationException("No se encontró el paquete embebido de PCRemote.Agent.exe.");
 
             using var gz = new GZipStream(resStream, CompressionMode.Decompress);
-            using var outFile = File.Create(targetExe);
+            using var outFile = File.Create(stagingExe);
             gz.CopyTo(outFile);
+            outFile.Flush(flushToDisk: true);
         }
+
+        ReplaceFileWithRetries(stagingExe, targetExe, backupOldExe);
 
         var currentExe = Environment.ProcessPath;
         var uninstallerExe = Path.Combine(installDir, "Uninstall-PCRemoteHub.exe");
         if (!string.IsNullOrWhiteSpace(currentExe) && File.Exists(currentExe) &&
             !string.Equals(currentExe, uninstallerExe, StringComparison.OrdinalIgnoreCase))
         {
-            File.Copy(currentExe, uninstallerExe, overwrite: true);
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                try
+                {
+                    File.Copy(currentExe, uninstallerExe, overwrite: true);
+                    break;
+                }
+                catch (IOException) when (attempt < 4)
+                {
+                    Thread.Sleep(250);
+                }
+                catch
+                {
+                    break;
+                }
+            }
         }
 
         if (enableFirewall)
         {
-            onProgress?.Invoke(72, "Configurando regla en Firewall de Windows...");
+            onProgress?.Invoke(72, "Configurando regla en Firewall de Windows (solo redes privadas)...");
             RunNetsh($"advfirewall firewall delete rule name=\"{FirewallRuleName}\"");
-            RunNetsh($"advfirewall firewall add rule name=\"{FirewallRuleName}\" dir=in action=allow protocol=TCP localport=5050 profile=private,public");
+            RunNetsh($"advfirewall firewall add rule name=\"{FirewallRuleName}\" dir=in action=allow protocol=TCP localport=5050 profile=private");
         }
 
         onProgress?.Invoke(88, "Configurando accesos directos e inicio...");
@@ -142,13 +175,90 @@ internal static class Program
         onProgress?.Invoke(100, "¡Instalación completada! Abriendo ventana QR...");
         if (launchAfter)
         {
-            Process.Start(new ProcessStartInfo
+            Thread.Sleep(350);
+            try
             {
-                FileName = "explorer.exe",
-                Arguments = $"\"{targetExe}\"",
-                UseShellExecute = true
-            });
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    Arguments = $"\"{targetExe}\"",
+                    UseShellExecute = true
+                });
+            }
+            catch
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = targetExe,
+                    WorkingDirectory = installDir,
+                    UseShellExecute = true
+                });
+            }
         }
+    }
+
+    private static void StopRunningAgentProcesses()
+    {
+        for (int pass = 0; pass < 10; pass++)
+        {
+            var procs = Process.GetProcessesByName("PCRemote.Agent");
+            if (procs.Length == 0) break;
+
+            foreach (var proc in procs)
+            {
+                try
+                {
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                        proc.WaitForExit(3000);
+                    }
+                }
+                catch { }
+                finally { proc.Dispose(); }
+            }
+
+            Thread.Sleep(250);
+        }
+    }
+
+    private static void ReplaceFileWithRetries(string stagingExe, string targetExe, string backupOldExe)
+    {
+        try { if (File.Exists(backupOldExe)) File.Delete(backupOldExe); } catch { }
+
+        Exception? lastError = null;
+        for (int attempt = 0; attempt < 20; attempt++)
+        {
+            try
+            {
+                if (File.Exists(targetExe))
+                {
+                    // Renaming an existing .exe works on Windows even if Defender/OS briefly holds a read lock
+                    try
+                    {
+                        if (File.Exists(backupOldExe)) File.Delete(backupOldExe);
+                        File.Move(targetExe, backupOldExe, overwrite: true);
+                    }
+                    catch
+                    {
+                        File.Delete(targetExe);
+                    }
+                }
+
+                File.Move(stagingExe, targetExe, overwrite: true);
+                try { if (File.Exists(backupOldExe)) File.Delete(backupOldExe); } catch { }
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                lastError = ex;
+                StopRunningAgentProcesses();
+                Thread.Sleep(300);
+            }
+        }
+
+        try { if (File.Exists(stagingExe)) File.Delete(stagingExe); } catch { }
+        throw new IOException($"No se pudo reemplazar {targetExe} tras varios intentos.", lastError);
     }
 
     private static void RunUninstall()

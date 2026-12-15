@@ -22,32 +22,50 @@ public static class AgentEndpoints
     {
         app.MapGet("/", () => Results.Ok(new ApiResponse(true, "PC Remote Hub Agent activo")));
 
-        app.MapMethods("/health", ["GET", "HEAD", "POST"], (AgentConfigService cfg) =>
+        app.MapMethods("/health", ["GET", "HEAD", "POST"], (AgentConfigService cfg, TlsCertificateService tls) =>
             Results.Ok(new
             {
                 success = true,
                 message = "Conectado",
                 hostname = Environment.MachineName,
                 port = cfg.GetPort(),
-                steamInstalled = SteamService.GetSteamDir() != null
+                tls = true,
+                fingerprint = tls.FingerprintSha256,
+                steamInstalled = SteamService.GetSteamDir() != null,
+                proofKey = cfg.GetPairingProofKey()
             }));
 
-        app.MapGet("/api/discover", (AgentConfigService cfg) =>
-            Results.Ok(new
+        app.MapGet("/api/discover", (HttpContext ctx, AgentConfigService cfg, TlsCertificateService tls) =>
+        {
+            var nonce = ctx.Request.Query["nonce"].FirstOrDefault();
+            if (!string.IsNullOrEmpty(nonce) && !AgentConfigService.IsValidChallengeNonce(nonce))
+            {
+                return Results.BadRequest(new ApiResponse(false, "Nonce de verificación inválido"));
+            }
+
+            var proof = !string.IsNullOrEmpty(nonce) ? cfg.ComputeDiscoveryProof(nonce) : null;
+            return Results.Ok(new
             {
                 product = "PCRemoteHub",
                 version = UpdateService.CurrentVersion,
                 hostname = Environment.MachineName,
                 ip = AgentConfigService.GetPrimaryLanIp(),
-                port = cfg.GetPort()
-            }));
+                port = cfg.GetPort(),
+                tls = true,
+                fingerprint = tls.FingerprintSha256,
+                proof
+            });
+        });
 
-        app.MapPost("/api/pair/verify", () =>
+        app.MapPost("/api/pair/verify", (AgentConfigService cfg, TlsCertificateService tls) =>
             Results.Ok(new
             {
                 success = true,
                 message = $"Vinculado con {Environment.MachineName}",
-                hostname = Environment.MachineName
+                hostname = Environment.MachineName,
+                tls = true,
+                fingerprint = tls.FingerprintSha256,
+                proofKey = cfg.GetPairingProofKey()
             }));
 
         // Power endpoints

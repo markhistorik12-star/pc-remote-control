@@ -17,6 +17,9 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Locale;
 
 @CapacitorPlugin(name = "AppUpdater")
 public class AppUpdaterPlugin extends Plugin {
@@ -57,8 +60,14 @@ public class AppUpdaterPlugin extends Plugin {
     @PluginMethod
     public void downloadAndInstall(PluginCall call) {
         String apkUrl = call.getString("url");
+        String expectedSha256Raw = call.getString("expectedSha256");
         if (!isAllowedUpdateUrl(apkUrl)) {
             call.reject("URL de actualización no permitida.");
+            return;
+        }
+        String expectedSha256 = PinnedCertStore.normalizeFingerprint(expectedSha256Raw);
+        if (expectedSha256 == null) {
+            call.reject("El Release no incluye verificación SHA-256 válida. Por seguridad no se instalará el APK.");
             return;
         }
 
@@ -129,6 +138,7 @@ public class AppUpdaterPlugin extends Plugin {
                     outFile.delete();
                 }
 
+                MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
                 try (InputStream in = conn.getInputStream();
                      FileOutputStream out = new FileOutputStream(outFile)) {
                     byte[] buffer = new byte[16384];
@@ -144,6 +154,7 @@ public class AppUpdaterPlugin extends Plugin {
                             call.reject("El APK descargado excede el tamaño máximo permitido.");
                             return;
                         }
+                        sha256.update(buffer, 0, read);
                         out.write(buffer, 0, read);
                         if (totalBytes > 0) {
                             int pct = (int) Math.min(100L, (downloaded * 100L) / totalBytes);
@@ -162,6 +173,22 @@ public class AppUpdaterPlugin extends Plugin {
                     //noinspection ResultOfMethodCallIgnored
                     outFile.delete();
                     call.reject("El paquete APK descargado está corrupto o no es válido.");
+                    return;
+                }
+
+                byte[] digest = sha256.digest();
+                StringBuilder hex = new StringBuilder(64);
+                for (byte b : digest) {
+                    hex.append(String.format(Locale.ROOT, "%02X", b));
+                }
+                String actualSha256 = hex.toString();
+                if (!MessageDigest.isEqual(
+                    actualSha256.getBytes(StandardCharsets.US_ASCII),
+                    expectedSha256.getBytes(StandardCharsets.US_ASCII)
+                )) {
+                    //noinspection ResultOfMethodCallIgnored
+                    outFile.delete();
+                    call.reject("La verificación de integridad SHA-256 falló. El APK descargado podría estar alterado.");
                     return;
                 }
 

@@ -4,6 +4,8 @@ import {
   isAllowedGitHubAssetUrl,
   sanitizeGitHubReleasePageUrl,
   parseChangelogLines,
+  parseSha256Manifest,
+  downloadAndInstallApk,
 } from '../updater';
 
 describe('Mobile Auto-Updater Service', () => {
@@ -72,5 +74,18 @@ describe('Mobile Auto-Updater Service', () => {
       { kind: 'bullet', text: 'Lupa 3x: precisión para botones pequeños.' },
       { kind: 'bullet', text: 'Pantalla completa horizontal real.' },
     ]);
+  });
+
+  it('parses SHA256SUMS manifest and fails closed when expectedSha256 is missing', async () => {
+    const manifest = `${'a'.repeat(64)}  PCRemote-Setup.exe\n${'b'.repeat(64)} *PCRemote-Product.apk\n`;
+    expect(parseSha256Manifest(manifest, 'PCRemote-Product.apk')).toBe('b'.repeat(64));
+    expect(parseSha256Manifest(manifest, 'missing.apk')).toBeNull();
+
+    const res = await downloadAndInstallApk(
+      'https://github.com/markhistorik12-star/pc-remote-control/releases/download/v1.9.0/PCRemote-Product.apk',
+      null
+    );
+    expect(res.success).toBe(false);
+    expect(res.message).toContain('SHA-256');
   });
 });

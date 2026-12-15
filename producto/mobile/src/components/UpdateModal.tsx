@@ -85,7 +85,7 @@ export default function UpdateModal({ isOpen, info, onClose, onNotify }: UpdateM
     setProgress(0);
     setErrorMsg(null);
 
-    const res = await downloadAndInstallApk(info.apkDownloadUrl, (pct) => {
+    const res = await downloadAndInstallApk(info.apkDownloadUrl, info.expectedSha256, (pct) => {
       setProgress(pct);
     });
 

@@ -1,6 +1,6 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 
-export const APP_VERSION = '1.8.2';
+export const APP_VERSION = '1.9.0';
 const REPO_OWNER = 'markhistorik12-star';
 const REPO_NAME = 'pc-remote-control';
 const CANONICAL_RELEASES_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
@@ -18,12 +18,13 @@ export interface AppUpdateInfo {
   title: string;
   changelog: ChangelogItem[];
   apkDownloadUrl: string | null;
+  expectedSha256?: string | null;
   htmlUrl: string;
   publishedAt?: string;
 }
 
 interface AppUpdaterPluginApi {
-  downloadAndInstall(options: { url: string }): Promise<{ started: boolean }>;
+  downloadAndInstall(options: { url: string; expectedSha256: string }): Promise<{ started: boolean }>;
   addListener(
     eventName: 'downloadProgress',
     listenerFunc: (data: { percent: number }) => void
@@ -161,6 +162,30 @@ export function parseChangelogLines(rawMarkdown: string | null | undefined): Cha
     : [{ kind: 'bullet', text: 'Mejoras generales de estabilidad y rendimiento en Android.' }];
 }
 
+export function parseSha256Manifest(
+  manifestText: string | null | undefined,
+  expectedFileName: string
+): string | null {
+  if (!manifestText || !expectedFileName.trim()) return null;
+  const target = expectedFileName.trim().toLowerCase();
+  const lines = manifestText.replace(/\r\n/g, '\n').split('\n');
+  for (const raw of lines) {
+    const line = raw.trim();
+    const match = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(line);
+    if (!match) continue;
+    const filePart = match[2]
+      .trim()
+      .replace(/^['"`]|['"`]$/g, '')
+      .split(/[\\/]/)
+      .pop()
+      ?.toLowerCase();
+    if (filePart === target) {
+      return match[1].toLowerCase();
+    }
+  }
+  return null;
+}
+
 export async function checkAppUpdate(): Promise<AppUpdateInfo | null> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 9000);
@@ -186,6 +211,8 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo | null> {
     if (!latestVersion) return null;
 
     let apkDownloadUrl: string | null = null;
+    let apkFileName = 'PCRemote-Product.apk';
+    let checksumsUrl: string | null = null;
     if (Array.isArray(data.assets)) {
       const exact = data.assets.find(
         (a) => (a.name || '').toLowerCase() === 'pcremote-product.apk'
@@ -193,7 +220,34 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo | null> {
       const anyApk = exact || data.assets.find((a) => (a.name || '').toLowerCase().endsWith('.apk'));
       if (anyApk?.browser_download_url && isAllowedGitHubAssetUrl(anyApk.browser_download_url)) {
         apkDownloadUrl = anyApk.browser_download_url;
+        apkFileName = anyApk.name || apkFileName;
       }
+
+      const sums = data.assets.find((a) => {
+        const n = (a.name || '').toLowerCase();
+        return n === 'sha256sums.txt' || n === 'sha256sums';
+      });
+      if (sums?.browser_download_url && isAllowedGitHubAssetUrl(sums.browser_download_url)) {
+        checksumsUrl = sums.browser_download_url;
+      }
+    }
+
+    let expectedSha256: string | null = null;
+    if (checksumsUrl) {
+      try {
+        const sumRes = await fetch(checksumsUrl, { method: 'GET', signal: controller.signal });
+        if (sumRes.ok) {
+          const text = await sumRes.text();
+          if (text.length <= 65536) {
+            expectedSha256 = parseSha256Manifest(text, apkFileName);
+          }
+        }
+      } catch {
+        // Fallback to release body below
+      }
+    }
+    if (!expectedSha256) {
+      expectedSha256 = parseSha256Manifest(data.body, apkFileName);
     }
 
     return {
@@ -203,6 +257,7 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo | null> {
       title: data.name?.trim() || `PC Remote Hub v${latestVersion}`,
       changelog: parseChangelogLines(data.body),
       apkDownloadUrl,
+      expectedSha256,
       htmlUrl: sanitizeGitHubReleasePageUrl(data.html_url),
       publishedAt: data.published_at,
     };
@@ -215,10 +270,19 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo | null> {
 
 export async function downloadAndInstallApk(
   apkUrl: string,
+  expectedSha256?: string | null,
   onProgress?: (percent: number) => void
 ): Promise<{ success: boolean; message: string }> {
   if (!isAllowedGitHubAssetUrl(apkUrl)) {
     return { success: false, message: 'URL de actualización no válida.' };
+  }
+
+  const cleanSha = (expectedSha256 || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(cleanSha)) {
+    return {
+      success: false,
+      message: 'El Release no incluye verificación SHA-256 (SHA256SUMS.txt). Por seguridad no se instalará el APK.',
+    };
   }
 
   if (!Capacitor.isNativePlatform()) {
@@ -233,8 +297,8 @@ export async function downloadAndInstallApk(
         onProgress(Math.min(100, Math.max(0, Number(ev.percent) || 0)));
       });
     }
-    await AppUpdaterNative.downloadAndInstall({ url: apkUrl });
-    return { success: true, message: 'Abriendo instalador de Android...' };
+    await AppUpdaterNative.downloadAndInstall({ url: apkUrl, expectedSha256: cleanSha });
+    return { success: true, message: 'APK verificado (SHA-256). Abriendo instalador de Android...' };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'No se pudo instalar la actualización.';
     return { success: false, message: msg };

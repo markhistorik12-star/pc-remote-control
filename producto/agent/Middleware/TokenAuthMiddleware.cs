@@ -10,6 +10,7 @@ public class TokenAuthMiddleware
 {
     private const int MaxFailedAttemptsPerIp = 8;
     private const int MaxGlobalFailedAttempts = 24;
+    private const int MaxTrackedIpEntries = 4096;
     private static readonly TimeSpan WindowDuration = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan LockoutDuration = TimeSpan.FromMinutes(1);
 
@@ -79,21 +80,17 @@ public class TokenAuthMiddleware
             return;
         }
 
-        var clientKey = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        var clientKey = NormalizeClientIpKey(context.Connection.RemoteIpAddress);
         var now = DateTime.UtcNow;
 
-        if (Interlocked.Increment(ref _requestCounter) % 128 == 0)
+        if (Interlocked.Increment(ref _requestCounter) % 128 == 0 || _failedByIp.Count > MaxTrackedIpEntries)
         {
             PruneExpiredTrackers(now);
         }
 
-        if (IsGlobalLockedOut(now, out var globalRetrySec) ||
-            (_failedByIp.TryGetValue(clientKey, out var existing) && existing.LockedUntilUtc > now))
+        if (_failedByIp.TryGetValue(clientKey, out var existing) && existing.LockedUntilUtc > now)
         {
-            var ipRetrySec = _failedByIp.TryGetValue(clientKey, out var ex) && ex.LockedUntilUtc > now
-                ? (int)Math.Ceiling((ex.LockedUntilUtc - now).TotalSeconds)
-                : 0;
-            var retrySec = Math.Max(1, Math.Max(globalRetrySec, ipRetrySec));
+            var retrySec = Math.Max(1, (int)Math.Ceiling((existing.LockedUntilUtc - now).TotalSeconds));
 
             context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
             context.Response.Headers.RetryAfter = retrySec.ToString();
@@ -145,50 +142,58 @@ public class TokenAuthMiddleware
         await _next(context);
     }
 
-    private bool IsGlobalLockedOut(DateTime now, out int retrySeconds)
+    private static string NormalizeClientIpKey(IPAddress? remoteIp)
     {
-        lock (_globalRateLock)
-        {
-            if (_globalTracker.LockedUntilUtc > now)
-            {
-                retrySeconds = (int)Math.Ceiling((_globalTracker.LockedUntilUtc - now).TotalSeconds);
-                return true;
-            }
-            retrySeconds = 0;
-            return false;
-        }
+        if (remoteIp is null) return "unknown";
+        return remoteIp.IsIPv4MappedToIPv6
+            ? remoteIp.MapToIPv4().ToString()
+            : remoteIp.ToString();
     }
 
     private void RecordFailedAttempt(string clientKey, DateTime now)
     {
-        _failedByIp.AddOrUpdate(
-            clientKey,
-            _ => new AttemptTracker(1, now, DateTime.MinValue),
-            (_, prev) =>
-            {
-                if (now - prev.WindowStartUtc > WindowDuration)
-                {
-                    return new AttemptTracker(1, now, DateTime.MinValue);
-                }
-
-                var nextCount = prev.Count + 1;
-                var lockUntil = nextCount >= MaxFailedAttemptsPerIp ? now.Add(LockoutDuration) : DateTime.MinValue;
-                return new AttemptTracker(nextCount, prev.WindowStartUtc, lockUntil);
-            });
-
+        bool underGlobalAttack;
         lock (_globalRateLock)
         {
-            if (now - _globalTracker.WindowStartUtc > WindowDuration)
+            if (now - _globalTracker.WindowStartUtc > WindowDuration && _globalTracker.LockedUntilUtc <= now)
             {
                 _globalTracker = new AttemptTracker(1, now, DateTime.MinValue);
             }
             else
             {
-                var nextGlobal = _globalTracker.Count + 1;
-                var lockUntil = nextGlobal >= MaxGlobalFailedAttempts ? now.Add(LockoutDuration) : _globalTracker.LockedUntilUtc;
-                _globalTracker = new AttemptTracker(nextGlobal, _globalTracker.WindowStartUtc, lockUntil);
+                var windowStart = now - _globalTracker.WindowStartUtc > WindowDuration
+                    ? now
+                    : _globalTracker.WindowStartUtc;
+                var nextGlobal = (windowStart == now ? 0 : _globalTracker.Count) + 1;
+                var lockUntil = nextGlobal >= MaxGlobalFailedAttempts
+                    ? now.Add(LockoutDuration)
+                    : _globalTracker.LockedUntilUtc;
+                _globalTracker = new AttemptTracker(nextGlobal, windowStart, lockUntil);
             }
+            underGlobalAttack = _globalTracker.LockedUntilUtc > now;
         }
+
+        var maxAttemptsForIp = underGlobalAttack ? 1 : MaxFailedAttemptsPerIp;
+
+        _failedByIp.AddOrUpdate(
+            clientKey,
+            _ =>
+            {
+                var lockUntil = 1 >= maxAttemptsForIp ? now.Add(LockoutDuration) : DateTime.MinValue;
+                return new AttemptTracker(1, now, lockUntil);
+            },
+            (_, prev) =>
+            {
+                if (now - prev.WindowStartUtc > WindowDuration && prev.LockedUntilUtc <= now)
+                {
+                    var initialLock = 1 >= maxAttemptsForIp ? now.Add(LockoutDuration) : DateTime.MinValue;
+                    return new AttemptTracker(1, now, initialLock);
+                }
+
+                var nextCount = prev.Count + 1;
+                var lockUntil = nextCount >= maxAttemptsForIp ? now.Add(LockoutDuration) : prev.LockedUntilUtc;
+                return new AttemptTracker(nextCount, prev.WindowStartUtc, lockUntil);
+            });
     }
 
     private void PruneExpiredTrackers(DateTime now)

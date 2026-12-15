@@ -14,11 +14,13 @@ import FileTransferModal from './components/FileTransferModal';
 import UpdateModal, { UpdateBanner } from './components/UpdateModal';
 import ProfileAvatar, { ProfileIconGlyph } from './components/ProfileAvatar';
 import { checkAppUpdate, type AppUpdateInfo } from './services/updater';
+import { pinHostCertificate } from './services/tlsTrust';
 import { useSettings, type DeviceProfile } from './hooks/useSettings';
 import { useTheme } from './hooks/useTheme';
 import {
   checkHealth,
   verifyConnection,
+  verifyDiscoveredHostIdentity,
   discoverPcsOnWifi,
   shutdown,
   restart,
@@ -160,22 +162,46 @@ export default function App() {
       let health = await checkHealth(targetIp, targetPort, profile.token);
       if (seq !== syncSeqRef.current) return;
 
-      // Auto-recover if the router assigned a new DHCP IP to this PC
-      if (!health.success && profile.hostname) {
-        const candidates = await discoverPcsOnWifi(profile.ip, profile.port);
+      // Auto-recover if the router assigned a new DHCP IP to this PC.
+      // SECURITY (CRIT-01): Fail-closed without proofKey, and require unauthenticated
+      // HMAC-SHA256 challenge-response proof of server identity (plus strict TLS fingerprint
+      // match when pinned) BEFORE pinning the new IP or sending any Bearer token.
+      if (!health.success && profile.hostname && profile.proofKey) {
+        const candidates = await discoverPcsOnWifi(profile.ip, profile.port, {
+          completePrimarySubnetWave: true,
+        });
         if (seq !== syncSeqRef.current) return;
 
-        const match = candidates.find(
+        const matchingCandidates = candidates.filter(
           (pc) =>
             pc.hostname.toLowerCase() === profile.hostname!.toLowerCase() &&
-            pc.ip !== profile.ip
+            pc.ip !== profile.ip &&
+            (!profile.certFingerprint || pc.fingerprint === profile.certFingerprint)
         );
-        if (match) {
-          const recovered = await checkHealth(match.ip, match.port, profile.token);
+
+        for (const candidate of matchingCandidates) {
+          const isGenuineServer = await verifyDiscoveredHostIdentity(
+            candidate.ip,
+            candidate.port,
+            profile.hostname,
+            profile.proofKey,
+            profile.certFingerprint
+          );
+          if (seq !== syncSeqRef.current) return;
+          if (!isGenuineServer) {
+            continue;
+          }
+
+          const matchedFp = profile.certFingerprint || candidate.fingerprint;
+          if (matchedFp) {
+            await pinHostCertificate(candidate.ip, matchedFp);
+          }
+
+          const recovered = await checkHealth(candidate.ip, candidate.port, profile.token);
           if (seq !== syncSeqRef.current) return;
           if (recovered.success) {
-            targetIp = match.ip;
-            targetPort = match.port;
+            targetIp = candidate.ip;
+            targetPort = candidate.port;
             health = recovered;
             upsertProfile({
               id: profile.id,
@@ -184,9 +210,12 @@ export default function App() {
               ip: targetIp,
               port: targetPort,
               token: profile.token,
-              hostname: recovered.hostname || match.hostname,
+              hostname: recovered.hostname || candidate.hostname,
+              certFingerprint: matchedFp,
+              proofKey: recovered.proofKey || profile.proofKey,
             });
             showToast(`IP actualizada automáticamente a ${targetIp}`, 'success');
+            break;
           }
         }
       }
@@ -209,12 +238,20 @@ export default function App() {
         setApps(selected.apps);
         updateProfileMeta(profile.id, {
           hostname: health.hostname || profile.hostname,
+          certFingerprint: health.fingerprint || profile.certFingerprint,
+          proofKey: health.proofKey || profile.proofKey,
           cachedApps: stripRunningFlags(selected.apps),
           lastConnectedAt: Date.now(),
         });
-      } else if (health.hostname && health.hostname !== profile.hostname) {
+      } else if (
+        (health.hostname && health.hostname !== profile.hostname) ||
+        (health.proofKey && health.proofKey !== profile.proofKey) ||
+        (health.fingerprint && health.fingerprint !== profile.certFingerprint)
+      ) {
         updateProfileMeta(profile.id, {
-          hostname: health.hostname,
+          hostname: health.hostname || profile.hostname,
+          certFingerprint: health.fingerprint || profile.certFingerprint,
+          proofKey: health.proofKey || profile.proofKey,
           lastConnectedAt: Date.now(),
         });
       }
@@ -362,12 +399,13 @@ export default function App() {
         port: payload.port,
         token: payload.token,
         hostname: payload.hostname,
+        certFingerprint: payload.certFingerprint,
       });
       showToast(`Perfil "${saved.name}" guardado`, 'success');
       return true;
     }
 
-    const res = await verifyConnection(payload.ip, payload.port, payload.token);
+    const res = await verifyConnection(payload.ip, payload.port, payload.token, payload.certFingerprint);
     if (!res.success) {
       return false;
     }
@@ -381,6 +419,8 @@ export default function App() {
       port: payload.port,
       token: payload.token,
       hostname: resolvedHost,
+      certFingerprint: res.fingerprint || payload.certFingerprint,
+      proofKey: res.proofKey,
     });
 
     setConnectionStatus('connected');

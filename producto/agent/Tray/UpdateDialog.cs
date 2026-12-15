@@ -9,6 +9,10 @@ namespace PCRemote.Agent.Tray;
 
 public sealed class UpdateDialog : Form
 {
+    // Dimensiones lógicas (96 DPI). Todo se escala uniformemente con UiScale.
+    internal const int LogicalWidth = 496;
+    internal const int LogicalHeight = 468;
+
     private readonly UpdateInfo _info;
     private readonly Action _onWillRestart;
     private readonly TextBox _notesBox;
@@ -44,10 +48,9 @@ public sealed class UpdateDialog : Form
         MaximizeBox = false;
         MinimizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(496, 468);
+        ClientSize = UiScale.Sz(LogicalWidth, LogicalHeight);
         BackColor = BgCanvas;
         ForeColor = TextPrimary;
-        Font = new Font("Segoe UI", 9.5f);
 
         _notesBox = new TextBox
         {
@@ -57,9 +60,9 @@ public sealed class UpdateDialog : Form
             ScrollBars = ScrollBars.Vertical,
             BackColor = BgCard,
             ForeColor = Color.FromArgb(226, 232, 240),
-            Font = new Font("Segoe UI", 9.2f),
+            Font = new Font("Segoe UI", 9.2f * (96f / 72f) * UiScale.S, FontStyle.Regular, GraphicsUnit.Pixel),
             Text = info.ReleaseNotes,
-            Bounds = new Rectangle(40, 146, 416, 206),
+            Bounds = UiScale.R(40, 146, 416, 206),
             TabStop = false
         };
 
@@ -67,7 +70,7 @@ public sealed class UpdateDialog : Form
         {
             Text = $"Actualizar ahora (v{info.LatestVersion})",
             IsPrimary = true,
-            Bounds = new Rectangle(28, 404, 286, 44)
+            Bounds = UiScale.R(28, 404, 286, 44)
         };
         _updateBtn.Click += OnUpdateClick;
 
@@ -75,7 +78,7 @@ public sealed class UpdateDialog : Form
         {
             Text = "Más tarde",
             IsPrimary = false,
-            Bounds = new Rectangle(326, 404, 142, 44)
+            Bounds = UiScale.R(326, 404, 142, 44)
         };
         _laterBtn.Click += (_, _) =>
         {
@@ -104,6 +107,7 @@ public sealed class UpdateDialog : Form
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+        UiScale.Apply(g);
 
         // Ambient emerald/sky glow
         using (var glowPath = new GraphicsPath())
@@ -122,40 +126,41 @@ public sealed class UpdateDialog : Form
         using (var bPath = AppIconFactory.RoundedRect(badgeRect, 12))
         using (var bFill = new SolidBrush(Color.FromArgb(28, 16, 185, 129)))
         using (var bPen = new Pen(Color.FromArgb(80, 16, 185, 129), 1f))
-        using (var bFont = new Font("Segoe UI Semibold", 7.6f, FontStyle.Bold))
+        using (var bFont = UiScale.Font("Segoe UI Semibold", 7.6f, FontStyle.Bold))
         using (var bText = new SolidBrush(Color.FromArgb(110, 231, 183)))
+        using (var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
         {
             g.FillPath(bFill, bPath);
             g.DrawPath(bPen, bPath);
-            var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
             g.DrawString("●  NUEVA ACTUALIZACIÓN", bFont, bText, badgeRect, sfC);
         }
 
         // Version transition pill on right: v1.7.0 -> v1.8.0
         var verText = $"v{_info.CurrentVersion}  →  v{_info.LatestVersion}";
-        using (var vFont = new Font("Consolas", 8.8f, FontStyle.Bold))
+        using (var vFont = UiScale.Font("Consolas", 8.8f, FontStyle.Bold))
         {
             var sz = g.MeasureString(verText, vFont);
-            int w = (int)sz.Width + 20;
-            var vRect = new Rectangle(ClientSize.Width - 28 - w, 22, w, 24);
+            int w = (int)Math.Ceiling(sz.Width) + 20;
+            var vRect = new Rectangle(LogicalWidth - 28 - w, 22, w, 24);
             using var vPath = AppIconFactory.RoundedRect(vRect, 12);
             using var vFill = new SolidBrush(Color.FromArgb(28, 56, 189, 248));
             using var vPen = new Pen(Color.FromArgb(75, 56, 189, 248), 1f);
             using var vBrush = new SolidBrush(Color.FromArgb(125, 211, 252));
+            using var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
             g.FillPath(vFill, vPath);
             g.DrawPath(vPen, vPath);
-            var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
             g.DrawString(verText, vFont, vBrush, vRect, sfC);
         }
 
         // Title & subtitle
-        using (var tFont = new Font("Segoe UI Semibold", 15f, FontStyle.Bold))
+        using (var tFont = UiScale.Font("Segoe UI Semibold", 15f, FontStyle.Bold))
         using (var tBrush = new SolidBrush(TextPrimary))
+        using (var sfEllipsis = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
         {
-            g.DrawString(_info.Title, tFont, tBrush, 28, 56);
+            g.DrawString(_info.Title, tFont, tBrush, new RectangleF(28, 56, LogicalWidth - 56, 30), sfEllipsis);
         }
 
-        using (var sFont = new Font("Segoe UI", 8.8f))
+        using (var sFont = UiScale.Font("Segoe UI", 8.8f))
         using (var sBrush = new SolidBrush(TextMuted))
         {
             g.DrawString("Qué se implementó y parchó en Windows (.exe):", sFont, sBrush, 28, 88);
@@ -171,24 +176,26 @@ public sealed class UpdateDialog : Form
             g.DrawPath(cBorder, cPath);
         }
 
-        using (var hdrFont = new Font("Segoe UI Semibold", 7.6f, FontStyle.Bold))
+        using (var hdrFont = UiScale.Font("Segoe UI Semibold", 7.6f, FontStyle.Bold))
         using (var hdrBrush = new SolidBrush(Color.FromArgb(113, 128, 150)))
         {
             g.DrawString("NOVEDADES WINDOWS (.EXE)", hdrFont, hdrBrush, cardRect.X + 14, cardRect.Y + 12);
         }
 
         // Status line & progress bar
-        using (var stFont = new Font("Segoe UI", 8.4f))
+        using (var stFont = UiScale.Font("Segoe UI", 8.4f))
         using (var stBrush = new SolidBrush(_downloading ? Color.FromArgb(56, 189, 248) : Color.FromArgb(113, 128, 150)))
+        using (var sfStatus = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
         {
-            g.DrawString(_statusText, stFont, stBrush, 30, 375);
+            float statusW = _downloading ? 386f : 436f;
+            g.DrawString(_statusText, stFont, stBrush, new RectangleF(30, 375, statusW, 18), sfStatus);
         }
 
         if (_downloading)
         {
-            using var pFont = new Font("Consolas", 8.4f, FontStyle.Bold);
+            using var pFont = UiScale.Font("Consolas", 8.4f, FontStyle.Bold);
             using var pBrush = new SolidBrush(Color.FromArgb(125, 211, 252));
-            var sfR = new StringFormat { Alignment = StringAlignment.Far };
+            using var sfR = new StringFormat { Alignment = StringAlignment.Far };
             g.DrawString($"{_progress}%", pFont, pBrush, new RectangleF(30, 375, 436, 16), sfR);
 
             var barBg = new Rectangle(28, 394, 440, 5);

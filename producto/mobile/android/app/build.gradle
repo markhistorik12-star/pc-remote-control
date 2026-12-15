@@ -24,8 +24,8 @@ android {
         applicationId "com.pcremote.product"
         minSdkVersion 24
         targetSdkVersion 36
-        versionCode 13
-        versionName "1.8.2"
+        versionCode 14
+        versionName "1.9.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
@@ -54,8 +54,23 @@ android {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            signingConfig hasReleaseSigning ? signingConfigs.release : signingConfigs.debug
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
         }
+    }
+}
+
+gradle.taskGraph.whenReady { taskGraph ->
+    def isReleaseTask = taskGraph.allTasks.any { task ->
+        task.name ==~ /.*(assemble|bundle|package|sign).*Release.*/
+    }
+    if (isReleaseTask && !hasReleaseSigning) {
+        throw new GradleException(
+            "Release signing is required (HIGH-05): configure producto/mobile/android/keystore.properties " +
+            "or KEYSTORE_PASSWORD + KEY_PASSWORD with app/release.keystore. " +
+            "Refusing to fall back to the Android debug keystore."
+        )
     }
 }
 

@@ -1,10 +1,12 @@
 import { renderHook, act } from '@testing-library/react';
 import { describe, it, expect, beforeEach } from 'vitest';
 import { useSettings } from '../useSettings';
+import { clearMemorySecretsForTests } from '../../services/secureStorage';
 
 describe('useSettings (multi-device profiles)', () => {
   beforeEach(() => {
     localStorage.clear();
+    clearMemorySecretsForTests();
   });
 
   it('starts empty when no profiles or legacy settings exist', () => {
@@ -76,5 +78,86 @@ describe('useSettings (multi-device profiles)', () => {
     });
     expect(result.current.profiles).toHaveLength(1);
     expect(result.current.activeProfileId).toBe(pc2Id);
+  });
+
+  it('persists 64-hex proofKey and clears stale proofKey when token is manually changed offline', () => {
+    const { result } = renderHook(() => useSettings());
+    const validProofKey = 'ABCDEF0123456789'.repeat(4);
+    let profileId = '';
+
+    act(() => {
+      const saved = result.current.upsertProfile({
+        name: 'PC Seguro',
+        icon: 'desktop',
+        ip: '192.168.0.15',
+        port: 5050,
+        token: 'TOK111',
+        hostname: 'SAFE-PC',
+        proofKey: validProofKey,
+      });
+      profileId = saved.id;
+    });
+
+    expect(result.current.activeProfile?.proofKey).toBe(validProofKey.toLowerCase());
+
+    // Editing name/IP while keeping same token preserves proofKey
+    act(() => {
+      result.current.upsertProfile({
+        id: profileId,
+        name: 'PC Seguro Renombrado',
+        icon: 'desktop',
+        ip: '192.168.0.15',
+        port: 5050,
+        token: 'TOK111',
+        hostname: 'SAFE-PC',
+      });
+    });
+    expect(result.current.activeProfile?.proofKey).toBe(validProofKey.toLowerCase());
+
+    // Changing token offline without new server verification clears stale proofKey
+    act(() => {
+      result.current.upsertProfile({
+        id: profileId,
+        name: 'PC Seguro Renombrado',
+        icon: 'desktop',
+        ip: '192.168.0.15',
+        port: 5050,
+        token: 'TOK222',
+        hostname: 'SAFE-PC',
+      });
+    });
+    expect(result.current.activeProfile?.proofKey).toBeUndefined();
+  });
+
+  it('MED-08: never persists Bearer token or proofKey in localStorage and scrubs legacy plaintext entries', () => {
+    const legacyProofKey = '0123456789abcdef'.repeat(4);
+    localStorage.setItem(
+      'pcRemoteHubSettings',
+      JSON.stringify({ ip: '192.168.0.50', port: 5050, token: 'SECRET_LEGACY_TOK', hostname: 'LEGACY-PC' })
+    );
+
+    const { result } = renderHook(() => useSettings());
+    expect(result.current.activeProfile?.token).toBe('SECRET_LEGACY_TOK');
+    expect(localStorage.getItem('pcRemoteHubSettings')).toBeNull();
+    expect(localStorage.getItem('pcRemoteHubProfiles_v1') || '').not.toContain('SECRET_LEGACY_TOK');
+
+    act(() => {
+      result.current.upsertProfile({
+        name: 'PC Bóveda',
+        icon: 'work',
+        ip: '192.168.0.60',
+        port: 5050,
+        token: 'TOP_SECRET_BEARER',
+        hostname: 'VAULT-PC',
+        proofKey: legacyProofKey,
+      });
+    });
+
+    const storedRaw = localStorage.getItem('pcRemoteHubProfiles_v1') || '';
+    expect(storedRaw).toContain('VAULT-PC');
+    expect(storedRaw).not.toContain('TOP_SECRET_BEARER');
+    expect(storedRaw).not.toContain(legacyProofKey);
+    expect(result.current.activeProfile?.token).toBe('TOP_SECRET_BEARER');
+    expect(result.current.activeProfile?.proofKey).toBe(legacyProofKey);
   });
 });

@@ -69,8 +69,29 @@ try {
 }
 
 $builtApk = Join-Path $productRoot "mobile\android\app\build\outputs\apk\release\app-release.apk"
+if (-not (Test-Path $builtApk)) {
+    throw "Expected signed release APK at $builtApk, but it was not generated."
+}
+
+$apksigner = Get-ChildItem -Path (Join-Path $env:ANDROID_HOME "build-tools\*\apksigner.bat") -ErrorAction SilentlyContinue |
+    Sort-Object FullName -Descending | Select-Object -First 1
+if ($apksigner) {
+    $certOutput = & $apksigner.FullName verify --verbose --print-certs $builtApk 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "APK signature verification failed (HIGH-05):`n$($certOutput -join "`n")"
+    }
+    if (($certOutput -join "`n") -match "CN=Android Debug") {
+        throw "SECURITY BLOCK (HIGH-05): Release APK was signed with the Android Debug keystore!"
+    }
+}
+
 $finalApk = Join-Path $distDir "PCRemote-Product.apk"
 Copy-Item $builtApk $finalApk -Force
 
-Write-Host "`n=== [4/4] Release Deliverables Ready ==="
+Write-Host "`n=== [4/4] Generating SHA256SUMS.txt & Release Deliverables ==="
+$exeHash = (Get-FileHash $finalSetupExe -Algorithm SHA256).Hash.ToLowerInvariant()
+$apkHash = (Get-FileHash $finalApk -Algorithm SHA256).Hash.ToLowerInvariant()
+$sumsPath = Join-Path $distDir "SHA256SUMS.txt"
+"$exeHash  PCRemote-Setup.exe`n$apkHash  PCRemote-Product.apk`n" | Set-Content -Path $sumsPath -Encoding Ascii -NoNewline
+
 Get-ChildItem $distDir | Select-Object Name, @{N='Size_MB';E={[math]::Round($_.Length/1MB,2)}}, LastWriteTime | Format-Table -AutoSize

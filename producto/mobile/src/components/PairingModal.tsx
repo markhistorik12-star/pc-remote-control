@@ -24,6 +24,7 @@ export interface PairingSubmitPayload {
   port: number;
   token: string;
   hostname?: string;
+  certFingerprint?: string;
   skipVerify?: boolean;
 }
 
@@ -148,6 +149,7 @@ export default function PairingModal({
                   port: parsed.port,
                   token: parsed.token,
                   hostname: parsed.hostname,
+                  certFingerprint: parsed.certFingerprint,
                 });
                 setConnecting(false);
                 if (ok) onClose();
@@ -200,8 +202,10 @@ export default function PairingModal({
     const targetPort = tab === 'wifi' && selectedPc ? selectedPc.port : Number(port) || 5050;
     const targetHost =
       tab === 'wifi' && selectedPc ? selectedPc.hostname : editingProfile?.hostname;
+    const targetFingerprint =
+      tab === 'wifi' && selectedPc ? selectedPc.fingerprint : editingProfile?.certFingerprint;
     const cleanToken = token.trim().toUpperCase();
-    return { targetIp, targetPort, targetHost, cleanToken };
+    return { targetIp, targetPort, targetHost, targetFingerprint, cleanToken };
   };
 
   const handleConnectSubmit = async (e: React.FormEvent) => {
@@ -209,7 +213,7 @@ export default function PairingModal({
     setError(null);
     setCanSaveOffline(false);
 
-    const { targetIp, targetPort, targetHost, cleanToken } = resolveFormTarget();
+    const { targetIp, targetPort, targetHost, targetFingerprint, cleanToken } = resolveFormTarget();
 
     if (!targetIp) {
       setError('Selecciona tu PC o ingresa la dirección IP.');
@@ -237,6 +241,7 @@ export default function PairingModal({
       port: targetPort,
       token: cleanToken,
       hostname: targetHost,
+      certFingerprint: targetFingerprint,
       skipVerify: Boolean(unchangedCredentials),
     });
     setConnecting(false);

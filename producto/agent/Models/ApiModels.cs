@@ -25,6 +25,7 @@ public record AppCatalogItem(
 public record AgentConfigData
 {
     public string Token { get; set; } = "";
+    public string HostSecret { get; set; } = "";
     public int Port { get; set; } = 5050;
     public bool InitializedApps { get; set; } = false;
     public List<SavedAppEntry> SelectedApps { get; set; } = [];

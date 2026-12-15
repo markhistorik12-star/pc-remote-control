@@ -17,6 +17,7 @@ public class PairingForm : Form
     private const int Gap = 12;
 
     private readonly AgentConfigService _config;
+    private readonly string _certFingerprint;
     private readonly Bitmap _brandBitmap;
     private readonly ModernButton _copyBtn;
     private readonly ModernButton _regenBtn;
@@ -28,6 +29,8 @@ public class PairingForm : Form
     private string _currentToken = "";
     private string _spacedToken = "";
     private UpdateInfo? _availableUpdate;
+    private bool _isServerOnline;
+    private string? _serverErrorMessage;
 
     private static readonly Color BgCanvas = Color.FromArgb(9, 9, 11);        // #09090B
     private static readonly Color BgCard = Color.FromArgb(18, 19, 24);        // #121318
@@ -35,12 +38,29 @@ public class PairingForm : Form
     private static readonly Color TextPrimary = Color.FromArgb(248, 250, 252);
     private static readonly Color TextMuted = Color.FromArgb(148, 163, 184);
     private static readonly Color AccentSky = Color.FromArgb(56, 189, 248);
+    private static readonly Color ErrorText = Color.FromArgb(252, 165, 165);
 
-    public PairingForm(AgentConfigService config, Icon appIcon, Action? onOpenUpdate = null, UpdateInfo? availableUpdate = null)
+    public bool IsServerOnline => _isServerOnline;
+
+    public string StatusBadgeText => _isServerOnline
+        ? $"●  En línea  ·  {Environment.MachineName}"
+        : $"●  Error puerto {_config.GetPort()}  ·  Sin conexión";
+
+    public PairingForm(
+        AgentConfigService config,
+        Icon appIcon,
+        string certFingerprint = "",
+        Action? onOpenUpdate = null,
+        UpdateInfo? availableUpdate = null,
+        bool isServerOnline = true,
+        string? serverErrorMessage = null)
     {
         _config = config;
+        _certFingerprint = certFingerprint;
         _onOpenUpdate = onOpenUpdate;
         _availableUpdate = availableUpdate;
+        _isServerOnline = isServerOnline;
+        _serverErrorMessage = serverErrorMessage;
         _brandBitmap = appIcon.ToBitmap();
 
         SetStyle(
@@ -167,6 +187,13 @@ public class PairingForm : Form
         _updateBannerBtn.Invalidate();
     }
 
+    public void SetServerStatus(bool isOnline, string? errorMessage = null)
+    {
+        _isServerOnline = isOnline;
+        _serverErrorMessage = errorMessage;
+        Invalidate();
+    }
+
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
@@ -184,7 +211,8 @@ public class PairingForm : Form
         _currentToken = token;
         _spacedToken = string.Join(" ", token.ToCharArray());
 
-        var payload = $"pcremote://pair?ip={ip}&port={port}&token={token}&name={host}";
+        var fpParam = string.IsNullOrWhiteSpace(_certFingerprint) ? "" : $"&fp={Uri.EscapeDataString(_certFingerprint)}";
+        var payload = $"pcremote://pair?ip={ip}&port={port}&token={token}&name={host}{fpParam}";
         using var qrGen = new QRCodeGenerator();
         using var qrData = qrGen.CreateQrCode(payload, QRCodeGenerator.ECCLevel.M);
         using var qrCode = new QRCode(qrData);
@@ -254,15 +282,18 @@ public class PairingForm : Form
         }
 
         using (var subFont = UiScale.Font("Segoe UI", 8.8f))
-        using (var subBrush = new SolidBrush(TextMuted))
+        using (var subBrush = new SolidBrush(_isServerOnline ? TextMuted : ErrorText))
         using (var nowrap = new StringFormat { FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter })
         {
-            g.DrawString("Agente de escritorio • Red local segura", subFont, subBrush,
-                new RectangleF(textX, 49, 300, 20), nowrap);
+            var subtitle = _isServerOnline
+                ? "Agente de escritorio • Red local segura"
+                : (_serverErrorMessage ?? $"No se pudo abrir el puerto TCP {_config.GetPort()}");
+            g.DrawString(subtitle, subFont, subBrush,
+                new RectangleF(textX, 49, 310, 20), nowrap);
         }
 
         // Píldora de estado (alineada a la derecha)
-        var statusText = $"●  En línea  ·  {Environment.MachineName}";
+        var statusText = StatusBadgeText;
         using (var pillFont = UiScale.Font("Segoe UI Semibold", 8.4f, FontStyle.Bold))
         using (var nowrap = new StringFormat(StringFormat.GenericTypographic) { FormatFlags = StringFormatFlags.NoWrap })
         {
@@ -272,9 +303,15 @@ public class PairingForm : Form
             var pillRect = new Rectangle(FormW - Pad - pillW, 27, pillW, 30);
 
             using var pillPath = AppIconFactory.RoundedRect(pillRect, 15);
-            using var pillFill = new SolidBrush(Color.FromArgb(24, 16, 185, 129));
-            using var pillBorder = new Pen(Color.FromArgb(75, 16, 185, 129), 1f);
-            using var pillTextBrush = new SolidBrush(Color.FromArgb(110, 231, 183));
+            using var pillFill = new SolidBrush(_isServerOnline
+                ? Color.FromArgb(24, 16, 185, 129)
+                : Color.FromArgb(32, 239, 68, 68));
+            using var pillBorder = new Pen(_isServerOnline
+                ? Color.FromArgb(75, 16, 185, 129)
+                : Color.FromArgb(96, 239, 68, 68), 1f);
+            using var pillTextBrush = new SolidBrush(_isServerOnline
+                ? Color.FromArgb(110, 231, 183)
+                : ErrorText);
             g.FillPath(pillFill, pillPath);
             g.DrawPath(pillBorder, pillPath);
 
@@ -318,11 +355,14 @@ public class PairingForm : Form
         }
 
         using (var hintFont = UiScale.Font("Segoe UI", 8.8f))
-        using (var hintBrush = new SolidBrush(TextMuted))
+        using (var hintBrush = new SolidBrush(_isServerOnline ? TextMuted : ErrorText))
         using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
         {
+            var qrHint = _isServerOnline
+                ? "Escanea este código desde\nla app Android"
+                : $"Servidor detenido (puerto {_config.GetPort()})\nLibera el puerto y reinicia la app";
             g.DrawString(
-                "Escanea este código desde\nla app Android",
+                qrHint,
                 hintFont,
                 hintBrush,
                 new RectangleF(qrPanel.X + 12, qrWhiteRect.Bottom + 10, qrPanel.Width - 24, qrPanel.Bottom - qrWhiteRect.Bottom - 22),
