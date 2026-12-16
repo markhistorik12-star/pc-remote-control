@@ -596,6 +596,58 @@ public sealed class SecurityAndServicesTests : IDisposable
         Assert.Equal(fp1, svc2.FingerprintSha256);
     }
 
+    [Fact]
+    public async Task TlsCertificateService_CompletesRealKestrelHttpsHandshake_WithMatchingFingerprint()
+    {
+        var tlsDir = Path.Combine(_tempDir, "tls_kestrel");
+        using var tlsSvc = new TlsCertificateService(tlsDir);
+
+        // Pick an ephemeral free port
+        using var probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        int freePort = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.ConfigureKestrel(k =>
+        {
+            k.Listen(IPAddress.Loopback, freePort, lo =>
+            {
+                lo.UseHttps(tlsSvc.Certificate, ho =>
+                {
+                    ho.SslProtocols = System.Security.Authentication.SslProtocols.Tls12 |
+                                      System.Security.Authentication.SslProtocols.Tls13;
+                });
+            });
+        });
+
+        await using var app = builder.Build();
+        app.MapGet("/api/ping", () => Results.Json(new { ok = true, fp = tlsSvc.FingerprintSha256 }));
+        await app.StartAsync();
+
+        try
+        {
+            string? observedFp = null;
+            using var handler = new System.Net.Http.HttpClientHandler
+            {
+                ServerCertificateCustomValidationCallback = (_, cert, _, _) =>
+                {
+                    observedFp = cert?.GetCertHashString(System.Security.Cryptography.HashAlgorithmName.SHA256)
+                        .ToUpperInvariant();
+                    return string.Equals(observedFp, tlsSvc.FingerprintSha256, StringComparison.Ordinal);
+                }
+            };
+            using var client = new System.Net.Http.HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
+            var resp = await client.GetAsync($"https://127.0.0.1:{freePort}/api/ping");
+            Assert.True(resp.IsSuccessStatusCode);
+            Assert.Equal(tlsSvc.FingerprintSha256, observedFp);
+        }
+        finally
+        {
+            await app.StopAsync();
+        }
+    }
+
     private static DefaultHttpContext CreateHttpContext(
         string method,
         string path,

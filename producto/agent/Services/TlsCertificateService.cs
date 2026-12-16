@@ -39,7 +39,7 @@ public sealed class TlsCertificateService : IDisposable
                 var loaded = new X509Certificate2(
                     _pfxPath,
                     password,
-                    X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
+                    X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.Exportable);
 
                 // Reuse existing certificate if it still has at least 30 days of validity left
                 if (loaded.HasPrivateKey && loaded.NotAfter > DateTime.UtcNow.AddDays(30))
@@ -97,11 +97,11 @@ public sealed class TlsCertificateService : IDisposable
         File.WriteAllText(_keyPath, password);
         File.WriteAllBytes(_pfxPath, pfxBytes);
 
-        // Reload with EphemeralKeySet so Kestrel can use the private key without leaving machine keys behind
+        // Reload with UserKeySet so Windows SChannel (Kestrel HTTPS) can access the private key during TLS handshakes
         return new X509Certificate2(
             pfxBytes,
             password,
-            X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
+            X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.Exportable);
     }
 
     public void Dispose()
