@@ -1,4 +1,5 @@
 import { Capacitor } from '@capacitor/core';
+import * as tlsTrust from './tlsTrust';
 import {
   nativePinnedDownloadFile,
   nativePinnedRequestJson,
@@ -171,10 +172,24 @@ async function requestApi<T = ApiResponse>(
         };
       }
       return { success: true, message: data?.message || 'OK', ...data };
-    } catch {
+    } catch (err) {
+      const rawErr = err instanceof Error ? err.message : String(err || '');
+      if (/fingerprint mismatch/i.test(rawErr)) {
+        return {
+          success: false,
+          message:
+            'El certificado de seguridad del PC cambió. Vuelve a escanear el QR actual en tu PC o usa la pestaña Wi-Fi.',
+        } as T & ApiResponse;
+      }
+      if (/private LAN|Host LAN/i.test(rawErr)) {
+        return {
+          success: false,
+          message: `La dirección ${cleanIp} no es una IP de red Wi-Fi local (usa 192.168.x.x, 10.x.x.x o 172.16-31.x.x).`,
+        } as T & ApiResponse;
+      }
       return {
         success: false,
-        message: 'No se pudo conectar con el PC. Verifica que esté encendido y en el mismo Wi-Fi.',
+        message: `No se pudo conectar con ${cleanIp}:${cleanPort}. Verifica que PC Remote Hub esté abierto en Windows, en el mismo Wi-Fi y permitido en el Firewall.`,
       } as T & ApiResponse;
     }
   }
@@ -229,12 +244,41 @@ export async function verifyConnection(
     proofKey?: string;
   }
 > {
+  const cleanIp = ip.trim();
+  const cleanPort = Number(port) || 5050;
+  const cleanToken = sanitizeTokenInput(token);
+
+  if (!isValidTargetEndpoint(cleanIp, cleanPort)) {
+    return {
+      success: false,
+      message: 'Dirección IP o puerto no válidos (ej: 192.168.0.11 y puerto 5050).',
+    };
+  }
+  if (cleanToken.length !== 6) {
+    return {
+      success: false,
+      message: 'El Token debe tener exactamente 6 caracteres alfanuméricos.',
+    };
+  }
+
   let effectiveFp = normalizeSha256Fingerprint(certFingerprint);
   if (effectiveFp) {
-    await pinHostCertificate(ip, effectiveFp);
+    const pinned = await pinHostCertificate(cleanIp, effectiveFp);
+    if (!pinned && Capacitor.isNativePlatform()) {
+      return {
+        success: false,
+        message: `La IP ${cleanIp} del código QR no pertenece a una red Wi-Fi local válida (desactiva VPNs como Radmin/Tailscale en el PC).`,
+      };
+    }
   } else if (Capacitor.isNativePlatform()) {
-    const probed = await probeLanPcTls(ip, port, true);
-    if (probed.found && probed.fingerprint) {
+    const probed = await probeLanPcTls(cleanIp, cleanPort, true, undefined, 3500);
+    if (!probed.found) {
+      return {
+        success: false,
+        message: `Sin respuesta de ${cleanIp}:${cleanPort}. Verifica que el celular y el PC estén en el mismo Wi-Fi y que el Firewall de Windows permita PC Remote Hub.`,
+      };
+    }
+    if (probed.fingerprint) {
       effectiveFp = normalizeSha256Fingerprint(probed.fingerprint);
     }
   }
@@ -245,9 +289,9 @@ export async function verifyConnection(
     fingerprint?: string;
     proofKey?: string;
   }>(
-    ip,
-    port,
-    token,
+    cleanIp,
+    cleanPort,
+    cleanToken,
     '/api/pair/verify',
     'POST',
     {}
@@ -754,6 +798,10 @@ export async function downloadFileBlobFromPc(
   });
 }
 
+export function sanitizeTokenInput(raw?: string | null): string {
+  return (raw || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 6);
+}
+
 export function parseQrPairingString(
   raw: string
 ): { ip: string; port: number; token: string; hostname?: string; certFingerprint?: string } | null {
@@ -763,7 +811,7 @@ export function parseQrPairingString(
     const url = new URL(trimmed.replace(/^pcremote:\/\//i, 'https://'));
     const ip = (url.searchParams.get('ip') || '').trim();
     const port = Number(url.searchParams.get('port') || '5050');
-    const token = (url.searchParams.get('token') || '').trim().toUpperCase();
+    const token = sanitizeTokenInput(url.searchParams.get('token'));
     const hostname = (url.searchParams.get('name') || '').trim().slice(0, 64);
     const certFingerprint = normalizeSha256Fingerprint(url.searchParams.get('fp'));
     if (!isValidTargetEndpoint(ip, port) || !/^[A-Z0-9]{6}$/.test(token)) return null;
@@ -773,6 +821,67 @@ export function parseQrPairingString(
   } catch {
     return null;
   }
+}
+
+export function parseManualConnectionInput(raw: string): {
+  ip?: string;
+  port?: number;
+  token?: string;
+  hostname?: string;
+  certFingerprint?: string;
+} | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return null;
+
+  if (trimmed.toLowerCase().startsWith('pcremote://')) {
+    return parseQrPairingString(trimmed);
+  }
+
+  // Matches "IP: 192.168.0.11:5050 | Token: 4AU75D" (or spaced token "4 A U 7 5 D")
+  const hasClipboardLabels = /\b(ip|token)\s*:/i.test(trimmed) || trimmed.includes('|');
+  if (hasClipboardLabels) {
+    const ipPortMatch =
+      /(?:ip\s*:\s*)?((?:\d{1,3}\.){3}\d{1,3}|[a-zA-Z0-9.-]+\.local)(?::(\d{1,5}))?/i.exec(
+        trimmed
+      );
+    const tokenMatch = /token\s*:\s*([a-zA-Z0-9][a-zA-Z0-9\s-]{4,16})/i.exec(trimmed);
+    const ip = ipPortMatch?.[1]?.trim();
+    const port = ipPortMatch?.[2] ? Number(ipPortMatch[2]) : undefined;
+    const token = tokenMatch ? sanitizeTokenInput(tokenMatch[1]) : undefined;
+    if (ip && isValidTargetEndpoint(ip, port || 5050)) {
+      return {
+        ip,
+        ...(port && port >= 1 && port <= 65535 ? { port } : {}),
+        ...(token && token.length === 6 ? { token } : {}),
+      };
+    }
+  }
+
+  // Matches "https://192.168.0.11:5050" or "http://192.168.0.11:5050"
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const ip = parsed.hostname.trim();
+      const port = parsed.port ? Number(parsed.port) : undefined;
+      if (isValidTargetEndpoint(ip, port || 5050)) {
+        return { ip, ...(port ? { port } : {}) };
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  // Matches "192.168.0.11:5050"
+  const hostPortMatch = /^([a-zA-Z0-9.-]+):(\d{1,5})$/.exec(trimmed);
+  if (hostPortMatch) {
+    const ip = hostPortMatch[1].trim();
+    const port = Number(hostPortMatch[2]);
+    if (isValidTargetEndpoint(ip, port)) {
+      return { ip, port };
+    }
+  }
+
+  return null;
 }
 
 const SHA256_K = new Uint32Array([
@@ -1005,7 +1114,7 @@ export async function verifyDiscoveredHostIdentity(
 
 async function probeHost(ip: string, port: number, timeoutMs = 550): Promise<DiscoveredPc | null> {
   if (Capacitor.isNativePlatform()) {
-    const nativeRes = await probeLanPcTls(ip, port, false);
+    const nativeRes = await probeLanPcTls(ip, port, false, undefined, 950);
     if (!nativeRes.found) return null;
     return {
       hostname: nativeRes.hostname || ip,
@@ -1047,53 +1156,98 @@ export async function discoverPcsOnWifi(
   port = 5050,
   options?: { completePrimarySubnetWave?: boolean }
 ): Promise<DiscoveredPc[]> {
-  const prefixes = new Set<string>();
+  const localIps = await tlsTrust.getLocalLanIps();
+  const ownIpSet = new Set(localIps);
+  const activeLocalPrefixes = new Set<string>();
+  for (const lip of localIps) {
+    if (/^(\d{1,3}\.){3}\d{1,3}$/.test(lip)) {
+      activeLocalPrefixes.add(lip.split('.').slice(0, 3).join('.'));
+    }
+  }
+
+  const prefixes = new Set<string>(activeLocalPrefixes);
   if (hintIp && /^(\d{1,3}\.){3}\d{1,3}$/.test(hintIp.trim())) {
     prefixes.add(hintIp.trim().split('.').slice(0, 3).join('.'));
   }
   ['192.168.0', '192.168.1', '192.168.100', '10.0.0'].forEach((p) => prefixes.add(p));
 
   const found = new Map<string, DiscoveredPc>();
+  const batchSize = 48;
 
-  // Wave 1: scan most common router DHCP ranges first (fast ~600ms hit!)
   const commonHosts = [
     ...Array.from({ length: 45 }, (_, i) => i + 2),
     ...Array.from({ length: 40 }, (_, i) => i + 100),
   ];
+  const commonSet = new Set(commonHosts);
 
-  const wave1Candidates: string[] = [];
-  prefixes.forEach((prefix) => {
-    commonHosts.forEach((h) => wave1Candidates.push(`${prefix}.${h}`));
-  });
+  const scanCandidateList = async (candidates: string[], minDoneBeforeEarlyExit = 1) => {
+    for (let i = 0; i < candidates.length; i += batchSize) {
+      const slice = candidates.slice(i, i + batchSize);
+      const results = await Promise.all(slice.map((ip) => probeHost(ip, port, 550)));
+      results.forEach((r) => {
+        if (r) found.set(`${r.ip}:${r.port}`, r);
+      });
+      if (found.size > 0 && i + batchSize >= minDoneBeforeEarlyExit) {
+        return true;
+      }
+    }
+    return found.size > 0;
+  };
 
-  const batchSize = 60;
-  const minWave1Count = options?.completePrimarySubnetWave ? commonHosts.length : 1;
-  for (let i = 0; i < wave1Candidates.length; i += batchSize) {
-    const slice = wave1Candidates.slice(i, i + batchSize);
-    const results = await Promise.all(slice.map((ip) => probeHost(ip, port, 550)));
-    results.forEach((r) => {
-      if (r) found.set(`${r.ip}:${r.port}`, r);
+  // Wave 0: If we know the phone's actual active Wi-Fi /24 subnet(s), scan the full /24 there FIRST!
+  if (activeLocalPrefixes.size > 0) {
+    const activeFast: string[] = [];
+    const activeRest: string[] = [];
+    activeLocalPrefixes.forEach((prefix) => {
+      commonHosts.forEach((h) => {
+        const candidate = `${prefix}.${h}`;
+        if (!ownIpSet.has(candidate)) activeFast.push(candidate);
+      });
+      for (let h = 2; h <= 254; h++) {
+        if (!commonSet.has(h)) {
+          const candidate = `${prefix}.${h}`;
+          if (!ownIpSet.has(candidate)) activeRest.push(candidate);
+        }
+      }
     });
-    if (found.size > 0 && i + batchSize >= minWave1Count) return Array.from(found.values());
+
+    // Complete both batches of common DHCP hosts on the phone's active Wi-Fi subnet (<1s total)
+    // so households with multiple PCs (e.g. .10 and .105) always see every PC in the list.
+    if (await scanCandidateList(activeFast, activeFast.length)) {
+      return Array.from(found.values());
+    }
+    if (await scanCandidateList(activeRest, activeRest.length)) {
+      return Array.from(found.values());
+    }
   }
 
-  // Wave 2: scan full remaining /24 on first two prefixes if nothing found in Wave 1
-  const primaryPrefixes = Array.from(prefixes).slice(0, 2);
-  const usedSet = new Set(commonHosts);
+  // Wave 1: scan most common router DHCP ranges on remaining prefixes
+  const fallbackPrefixes = Array.from(prefixes).filter((p) => !activeLocalPrefixes.has(p));
+  const wave1Candidates: string[] = [];
+  fallbackPrefixes.forEach((prefix) => {
+    commonHosts.forEach((h) => {
+      const candidate = `${prefix}.${h}`;
+      if (!ownIpSet.has(candidate)) wave1Candidates.push(candidate);
+    });
+  });
+
+  const minWave1Count = options?.completePrimarySubnetWave ? commonHosts.length : 1;
+  if (await scanCandidateList(wave1Candidates, minWave1Count)) {
+    return Array.from(found.values());
+  }
+
+  // Wave 2: scan full remaining /24 on first two fallback prefixes if nothing found yet
+  const primaryFallback = fallbackPrefixes.slice(0, 2);
   const wave2Candidates: string[] = [];
-  primaryPrefixes.forEach((prefix) => {
+  primaryFallback.forEach((prefix) => {
     for (let h = 2; h <= 254; h++) {
-      if (!usedSet.has(h)) wave2Candidates.push(`${prefix}.${h}`);
+      if (!commonSet.has(h)) {
+        const candidate = `${prefix}.${h}`;
+        if (!ownIpSet.has(candidate)) wave2Candidates.push(candidate);
+      }
     }
   });
 
-  for (let i = 0; i < wave2Candidates.length; i += batchSize) {
-    const slice = wave2Candidates.slice(i, i + batchSize);
-    const results = await Promise.all(slice.map((ip) => probeHost(ip, port, 550)));
-    results.forEach((r) => {
-      if (r) found.set(`${r.ip}:${r.port}`, r);
-    });
-  }
-
+  await scanCandidateList(wave2Candidates, wave2Candidates.length);
   return Array.from(found.values());
 }

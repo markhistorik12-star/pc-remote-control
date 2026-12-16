@@ -2,6 +2,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   isValidTargetEndpoint,
   parseQrPairingString,
+  parseManualConnectionInput,
+  sanitizeTokenInput,
+  discoverPcsOnWifi,
   getAppIconUrl,
   getDesktopWsUrl,
   getFileDownloadUrl,
@@ -10,6 +13,7 @@ import {
   computeDiscoveryProof,
   verifyDiscoveredHostIdentity,
 } from '../api';
+import * as tlsTrust from '../tlsTrust';
 
 describe('API Security & Validation', () => {
   const originalFetch = globalThis.fetch;
@@ -161,5 +165,78 @@ describe('API Security & Validation', () => {
     }) as unknown as typeof fetch;
 
     expect(await verifyDiscoveredHostIdentity('192.168.0.25', 5050, 'MY-PC', proofKey)).toBe(true);
+  });
+
+  it('parses manual pasted connection text, host:port strings, QR URIs, and spaced tokens', () => {
+    expect(sanitizeTokenInput('4 a u-7 5 d!!')).toBe('4AU75D');
+    expect(sanitizeTokenInput('  ab12cd34  ')).toBe('AB12CD');
+
+    expect(parseManualConnectionInput('IP: 192.168.0.11:5050 | Token: 4 A U 7 5 D')).toEqual({
+      ip: '192.168.0.11',
+      port: 5050,
+      token: '4AU75D',
+    });
+
+    expect(parseManualConnectionInput('192.168.31.18:5055')).toEqual({
+      ip: '192.168.31.18',
+      port: 5055,
+    });
+
+    expect(parseManualConnectionInput('https://10.0.0.45:5050/')).toEqual({
+      ip: '10.0.0.45',
+      port: 5050,
+    });
+
+    const fp = 'E'.repeat(64);
+    expect(
+      parseManualConnectionInput(
+        `pcremote://pair?ip=192.168.1.99&port=5050&token=zz99aa&name=WORK-PC&fp=${fp}`
+      )
+    ).toEqual({
+      ip: '192.168.1.99',
+      port: 5050,
+      token: 'ZZ99AA',
+      hostname: 'WORK-PC',
+      certFingerprint: fp,
+    });
+  });
+
+  it('discoverPcsOnWifi prioritizes device active Wi-Fi subnet and skips phone own IP', async () => {
+    vi.spyOn(tlsTrust, 'getLocalLanIps').mockResolvedValue(['192.168.68.105']);
+
+    const probedUrls: string[] = [];
+    globalThis.fetch = vi.fn(async (url: RequestInfo | URL) => {
+      const urlStr = String(url);
+      probedUrls.push(urlStr);
+      if (urlStr.includes('192.168.68.12:5050')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            product: 'PCRemoteHub',
+            hostname: 'DECO-PC',
+            port: 5050,
+            version: '1.9.4',
+            fingerprint: 'F'.repeat(64),
+          }),
+        } as Response;
+      }
+      throw new Error('timeout');
+    }) as unknown as typeof fetch;
+
+    const found = await discoverPcsOnWifi(undefined, 5050);
+    expect(found).toEqual([
+      {
+        hostname: 'DECO-PC',
+        ip: '192.168.68.12',
+        port: 5050,
+        version: '1.9.4',
+        fingerprint: 'F'.repeat(64),
+      },
+    ]);
+    // Phone's own IP (192.168.68.105) must never be probed
+    expect(probedUrls.some((u) => u.includes('192.168.68.105:'))).toBe(false);
+    // Found on non-hardcoded 192.168.68.x mesh subnet in first wave!
+    expect(probedUrls[0]).toContain('192.168.68.');
   });
 });

@@ -341,38 +341,159 @@ public class AgentConfigService
         }
     }
 
+    public sealed record LanAdapterCandidate(
+        string Name,
+        string Description,
+        NetworkInterfaceType InterfaceType,
+        bool HasIpv4Gateway,
+        IReadOnlyList<string> Ipv4Addresses);
+
+    private static readonly string[] VirtualOrVpnKeywords =
+    [
+        "Virtual",
+        "Hyper-V",
+        "WSL",
+        "vEthernet",
+        "VMware",
+        "VMnet",
+        "VirtualBox",
+        "Tailscale",
+        "WireGuard",
+        "ZeroTier",
+        "Radmin",
+        "Hamachi",
+        "TAP-",
+        "NordLynx",
+        "Docker",
+        "Npcap",
+        "Loopback"
+    ];
+
+    public static bool IsPrivateRfc1918Ipv4(IPAddress address)
+    {
+        if (address.AddressFamily != AddressFamily.InterNetwork) return false;
+        var b = address.GetAddressBytes();
+        if (b[0] == 10) return true;
+        if (b[0] == 192 && b[1] == 168) return true;
+        return b[0] == 172 && b[1] >= 16 && b[1] <= 31;
+    }
+
+    private static bool IsVirtualOrVpnAdapter(LanAdapterCandidate nic)
+    {
+        if (nic.InterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel or NetworkInterfaceType.Ppp)
+        {
+            return true;
+        }
+
+        foreach (var kw in VirtualOrVpnKeywords)
+        {
+            if (nic.Name.Contains(kw, StringComparison.OrdinalIgnoreCase) ||
+                nic.Description.Contains(kw, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static string SelectPrimaryLanIp(IEnumerable<LanAdapterCandidate> candidates)
+    {
+        string? bestIp = null;
+        var bestScore = int.MinValue;
+
+        foreach (var nic in candidates)
+        {
+            var isVirtualOrVpn = IsVirtualOrVpnAdapter(nic);
+            var isWifiOrEth = nic.InterfaceType is
+                NetworkInterfaceType.Wireless80211 or
+                NetworkInterfaceType.Ethernet or
+                NetworkInterfaceType.GigabitEthernet or
+                NetworkInterfaceType.FastEthernetT;
+
+            foreach (var rawIp in nic.Ipv4Addresses)
+            {
+                if (!IPAddress.TryParse(rawIp, out var ip) ||
+                    ip.AddressFamily != AddressFamily.InterNetwork ||
+                    IPAddress.IsLoopback(ip))
+                {
+                    continue;
+                }
+
+                var ipStr = ip.ToString();
+                if (ipStr.StartsWith("169.254.", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var isRfc1918 = IsPrivateRfc1918Ipv4(ip);
+                var score = 0;
+                if (!isVirtualOrVpn) score += 1000;
+                if (isRfc1918) score += 500;
+                if (nic.HasIpv4Gateway) score += 200;
+                if (isWifiOrEth) score += 50;
+
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestIp = ipStr;
+                }
+            }
+        }
+
+        return bestIp ?? "127.0.0.1";
+    }
+
     public static string GetPrimaryLanIp()
     {
         try
         {
-            var interfaces = NetworkInterface.GetAllNetworkInterfaces()
-                .Where(n =>
-                    n.OperationalStatus == OperationalStatus.Up &&
-                    n.NetworkInterfaceType != NetworkInterfaceType.Loopback &&
-                    !n.Description.Contains("Virtual", StringComparison.OrdinalIgnoreCase) &&
-                    !n.Description.Contains("Hyper-V", StringComparison.OrdinalIgnoreCase) &&
-                    !n.Description.Contains("WSL", StringComparison.OrdinalIgnoreCase) &&
-                    !n.Name.Contains("vEthernet", StringComparison.OrdinalIgnoreCase))
-                .OrderByDescending(n => n.GetIPProperties().GatewayAddresses.Count > 0)
-                .ToList();
-
-            foreach (var nic in interfaces)
+            var candidates = new List<LanAdapterCandidate>();
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
             {
-                var ipv4 = nic.GetIPProperties().UnicastAddresses
+                if (nic.OperationalStatus != OperationalStatus.Up ||
+                    nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                {
+                    continue;
+                }
+
+                IPInterfaceProperties props;
+                try
+                {
+                    props = nic.GetIPProperties();
+                }
+                catch
+                {
+                    continue;
+                }
+
+                var hasIpv4Gw = props.GatewayAddresses.Any(g =>
+                    g.Address.AddressFamily == AddressFamily.InterNetwork &&
+                    !g.Address.Equals(IPAddress.Any));
+
+                var ipv4List = props.UnicastAddresses
                     .Select(u => u.Address)
-                    .FirstOrDefault(a =>
-                        a.AddressFamily == AddressFamily.InterNetwork &&
-                        !IPAddress.IsLoopback(a) &&
-                        !a.ToString().StartsWith("169.254."));
-                if (ipv4 != null) return ipv4.ToString();
+                    .Where(a => a.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(a))
+                    .Select(a => a.ToString())
+                    .ToList();
+
+                if (ipv4List.Count > 0)
+                {
+                    candidates.Add(new LanAdapterCandidate(
+                        nic.Name ?? "",
+                        nic.Description ?? "",
+                        nic.NetworkInterfaceType,
+                        hasIpv4Gw,
+                        ipv4List));
+                }
             }
+
+            return SelectPrimaryLanIp(candidates);
         }
         catch
         {
-            // Fallback below
+            return "127.0.0.1";
         }
-
-        return "127.0.0.1";
     }
 
     private static string GenerateSecureToken()

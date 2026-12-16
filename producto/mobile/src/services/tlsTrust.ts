@@ -1,6 +1,7 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 
 interface TlsTrustPluginApi {
+  getLanInfo(): Promise<{ ips?: string[] }>;
   setPinnedHosts(options: { pins: Record<string, string> }): Promise<{ count: number }>;
   pinHost(options: { ip: string; fingerprint: string }): Promise<{ pinned: boolean }>;
   probeHost(options: {
@@ -8,6 +9,7 @@ interface TlsTrustPluginApi {
     port: number;
     autoPin?: boolean;
     nonce?: string;
+    timeoutMs?: number;
   }): Promise<{
     found: boolean;
     hostname?: string;
@@ -101,11 +103,27 @@ export async function pinHostCertificate(ip: string, fingerprint?: string): Prom
   }
 }
 
+export async function getLocalLanIps(): Promise<string[]> {
+  if (!Capacitor.isNativePlatform()) {
+    return [];
+  }
+  try {
+    const res = await TlsTrustNative.getLanInfo();
+    if (!Array.isArray(res?.ips)) return [];
+    return res.ips
+      .map((ip) => (typeof ip === 'string' ? ip.trim() : ''))
+      .filter((ip) => /^(\d{1,3}\.){3}\d{1,3}$/.test(ip));
+  } catch {
+    return [];
+  }
+}
+
 export async function probeLanPcTls(
   ip: string,
   port = 5050,
   autoPin = false,
-  nonce?: string
+  nonce?: string,
+  timeoutMs?: number
 ): Promise<{
   found: boolean;
   hostname?: string;
@@ -119,7 +137,7 @@ export async function probeLanPcTls(
     return { found: false };
   }
   try {
-    return await TlsTrustNative.probeHost({ ip: ip.trim(), port, autoPin, nonce });
+    return await TlsTrustNative.probeHost({ ip: ip.trim(), port, autoPin, nonce, timeoutMs });
   } catch {
     return { found: false };
   }

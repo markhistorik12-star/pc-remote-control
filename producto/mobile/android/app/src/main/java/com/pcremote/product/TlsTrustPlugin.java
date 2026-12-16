@@ -1,6 +1,7 @@
 package com.pcremote.product;
 
 import android.util.Base64;
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -14,15 +15,25 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -50,7 +61,7 @@ public class TlsTrustPlugin extends Plugin {
 
     private static boolean isValidEndpoint(String endpoint) {
         return endpoint != null
-            && endpoint.startsWith("/api/")
+            && (endpoint.equals("/health") || endpoint.startsWith("/api/"))
             && !endpoint.contains("..")
             && !endpoint.contains("\r")
             && !endpoint.contains("\n");
@@ -70,6 +81,61 @@ public class TlsTrustPlugin extends Plugin {
             baos.write(buf, 0, read);
         }
         return baos.toByteArray();
+    }
+
+    @PluginMethod
+    public void getLanInfo(PluginCall call) {
+        Set<String> prioritized = new LinkedHashSet<>();
+        List<String> secondary = new ArrayList<>();
+        try {
+            Enumeration<NetworkInterface> nics = NetworkInterface.getNetworkInterfaces();
+            if (nics != null) {
+                for (NetworkInterface nic : Collections.list(nics)) {
+                    if (nic == null || !nic.isUp() || nic.isLoopback() || nic.isVirtual()) {
+                        continue;
+                    }
+                    String name = (nic.getName() != null ? nic.getName() : "").toLowerCase(Locale.ROOT);
+                    if (name.startsWith("tun")
+                        || name.startsWith("tap")
+                        || name.startsWith("ppp")
+                        || name.startsWith("rmnet")
+                        || name.startsWith("ccmni")
+                        || name.startsWith("clat")
+                        || name.startsWith("dummy")
+                        || name.startsWith("wg")) {
+                        continue;
+                    }
+                    boolean isWifiOrEth = name.startsWith("wlan")
+                        || name.startsWith("eth")
+                        || name.startsWith("ap")
+                        || name.startsWith("swlan");
+
+                    Enumeration<InetAddress> addrs = nic.getInetAddresses();
+                    if (addrs == null) continue;
+                    for (InetAddress addr : Collections.list(addrs)) {
+                        if (addr instanceof Inet4Address && !addr.isLoopbackAddress() && !addr.isLinkLocalAddress()) {
+                            String hostAddr = addr.getHostAddress();
+                            if (hostAddr != null && PinnedCertStore.isPrivateLanHost(hostAddr) && !"127.0.0.1".equals(hostAddr)) {
+                                if (isWifiOrEth) {
+                                    prioritized.add(hostAddr);
+                                } else {
+                                    secondary.add(hostAddr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall back cleanly if interface enumeration is restricted
+        }
+
+        prioritized.addAll(secondary);
+        JSArray arr = new JSArray();
+        for (String ip : prioritized) {
+            arr.put(ip);
+        }
+        call.resolve(new JSObject().put("ips", arr));
     }
 
     @PluginMethod
@@ -108,6 +174,9 @@ public class TlsTrustPlugin extends Plugin {
         Integer portObj = call.getInt("port", 5050);
         int port = portObj != null ? portObj : 5050;
         boolean autoPin = Boolean.TRUE.equals(call.getBoolean("autoPin", false));
+        Integer timeoutObj = call.getInt("timeoutMs", 1100);
+        int connectTimeoutMs = timeoutObj != null ? Math.max(400, Math.min(timeoutObj, 10000)) : 1100;
+        int readTimeoutMs = Math.max(connectTimeoutMs, 1400);
         String nonce = call.getString("nonce");
         if (nonce != null) {
             nonce = nonce.trim();
@@ -122,6 +191,7 @@ public class TlsTrustPlugin extends Plugin {
             return;
         }
 
+        final String cleanIp = ip.trim();
         final String validNonce = nonce;
         HTTP_EXECUTOR.execute(() -> {
             HttpsURLConnection conn = null;
@@ -152,12 +222,12 @@ public class TlsTrustPlugin extends Plugin {
                 String discoverPath = (validNonce != null && !validNonce.isEmpty())
                     ? "/api/discover?nonce=" + validNonce
                     : "/api/discover";
-                URL url = new URL("https://" + ip.trim() + ":" + port + discoverPath);
+                URL url = new URL("https://" + cleanIp + ":" + port + discoverPath);
                 conn = (HttpsURLConnection) url.openConnection();
                 conn.setSSLSocketFactory(sslCtx.getSocketFactory());
                 conn.setHostnameVerifier((hostname, session) -> PinnedCertStore.isPrivateLanHost(hostname));
-                conn.setConnectTimeout(1400);
-                conn.setReadTimeout(1600);
+                conn.setConnectTimeout(connectTimeoutMs);
+                conn.setReadTimeout(readTimeoutMs);
                 conn.setRequestMethod("GET");
 
                 int code = conn.getResponseCode();
@@ -184,13 +254,14 @@ public class TlsTrustPlugin extends Plugin {
 
                 String fp = serverFp.get();
                 if (autoPin && fp != null) {
-                    PinnedCertStore.pinHost(getContext(), ip, fp);
+                    PinnedCertStore.pinHost(getContext(), cleanIp, fp);
                 }
 
                 JSObject res = new JSObject();
                 res.put("found", true);
-                res.put("hostname", json.optString("hostname", ip));
-                res.put("ip", json.optString("ip", ip));
+                res.put("hostname", json.optString("hostname", cleanIp));
+                // Always return the actual reachable IP that answered the TLS socket
+                res.put("ip", cleanIp);
                 res.put("port", json.optInt("port", port));
                 res.put("version", json.optString("version", ""));
                 res.put("fingerprint", fp != null ? fp : json.optString("fingerprint", ""));

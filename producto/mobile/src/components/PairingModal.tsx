@@ -2,9 +2,17 @@ import { useEffect, useRef, useState } from 'react';
 import type { DeviceProfile, ProfileIconKey } from '../hooks/useSettings';
 import {
   discoverPcsOnWifi,
+  parseManualConnectionInput,
   parseQrPairingString,
+  sanitizeTokenInput,
   type DiscoveredPc,
 } from '../services/api';
+import {
+  createNativeQrDetectorIfSupported,
+  decodeQrFromImageFile,
+  decodeQrFromVideoElement,
+  type BarcodeDetectorLike,
+} from '../services/qrScanner';
 import { PROFILE_ICON_OPTIONS, ProfileIconGlyph } from './ProfileAvatar';
 import {
   XIcon,
@@ -28,21 +36,47 @@ export interface PairingSubmitPayload {
   skipVerify?: boolean;
 }
 
+export type PairingConnectResult = { success: boolean; message?: string } | boolean;
+
 interface PairingModalProps {
   isOpen: boolean;
   mode: 'add' | 'edit';
   editingProfile?: DeviceProfile | null;
   hintIp?: string;
   onClose: () => void;
-  onConnect: (payload: PairingSubmitPayload) => Promise<boolean>;
+  onConnect: (payload: PairingSubmitPayload) => Promise<PairingConnectResult>;
+}
+
+interface ScannedQrTarget {
+  ip: string;
+  port: number;
+  token: string;
+  hostname?: string;
+  certFingerprint?: string;
 }
 
 declare global {
   interface Window {
-    BarcodeDetector?: new (options?: { formats: string[] }) => {
-      detect: (source: ImageBitmapSource) => Promise<Array<{ rawValue: string }>>;
+    BarcodeDetector?: {
+      new (options?: { formats: string[] }): {
+        detect: (source: ImageBitmapSource) => Promise<Array<{ rawValue: string }>>;
+      };
+      getSupportedFormats?: () => Promise<string[]>;
     };
   }
+}
+
+function normalizeConnectResult(res: PairingConnectResult, fallbackErr: string) {
+  if (typeof res === 'boolean') {
+    return {
+      success: res,
+      message: res ? 'Conectado' : fallbackErr,
+    };
+  }
+  return {
+    success: res.success,
+    message: res.message || (res.success ? 'Conectado' : fallbackErr),
+  };
 }
 
 export default function PairingModal({
@@ -63,25 +97,121 @@ export default function PairingModal({
   const [ip, setIp] = useState('');
   const [port, setPort] = useState('5050');
   const [token, setToken] = useState('');
+  const [pastedManualFp, setPastedManualFp] = useState<string | undefined>(undefined);
+  const [pastedManualHost, setPastedManualHost] = useState<string | undefined>(undefined);
+
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [canSaveOffline, setCanSaveOffline] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const stopCameraRef = useRef<() => void>(() => {});
   const [qrStatus, setQrStatus] = useState<string>('Iniciando cámara...');
+  const [qrSessionKey, setQrSessionKey] = useState(0);
+  const [scannedQrTarget, setScannedQrTarget] = useState<ScannedQrTarget | null>(null);
+
+  // Keep latest callbacks and profile metadata in a ref so parent re-renders or
+  // typing a profile name never tears down or restarts the live camera stream.
+  const latestRef = useRef({
+    mode,
+    editingProfile,
+    profileName,
+    profileIcon,
+    onConnect,
+    onClose,
+  });
+  latestRef.current = {
+    mode,
+    editingProfile,
+    profileName,
+    profileIcon,
+    onConnect,
+    onClose,
+  };
+
+  const processRawQrPayload = async (
+    rawValue: string,
+    stopCamera: () => void
+  ): Promise<'connected_or_failed' | 'invalid_qr'> => {
+    const parsed = parseQrPairingString(rawValue);
+    if (!parsed) {
+      setQrStatus(
+        'Ese código QR no pertenece a PC Remote Hub. Apunta al QR de la ventana en tu PC.'
+      );
+      return 'invalid_qr';
+    }
+
+    stopCamera();
+    try {
+      navigator.vibrate?.(50);
+    } catch {
+      // Ignore vibration errors on unsupported devices
+    }
+
+    setScannedQrTarget(parsed);
+    setIp(parsed.ip);
+    setPort(String(parsed.port));
+    setToken(parsed.token);
+    setError(null);
+    setCanSaveOffline(false);
+
+    const current = latestRef.current;
+    const chosenName = current.profileName.trim() || parsed.hostname || parsed.ip;
+    if (!current.profileName.trim() && parsed.hostname) {
+      setProfileName(parsed.hostname);
+    }
+
+    const displayTarget = parsed.hostname
+      ? `${parsed.hostname} (${parsed.ip}:${parsed.port})`
+      : `${parsed.ip}:${parsed.port}`;
+    setQrStatus(`Código QR leído — Conectando con ${displayTarget}...`);
+    setConnecting(true);
+
+    const rawRes = await current.onConnect({
+      id: current.mode === 'edit' ? current.editingProfile?.id : undefined,
+      name: chosenName,
+      icon: current.profileIcon,
+      ip: parsed.ip,
+      port: parsed.port,
+      token: parsed.token,
+      hostname: parsed.hostname,
+      certFingerprint: parsed.certFingerprint,
+    });
+
+    setConnecting(false);
+    const outcome = normalizeConnectResult(
+      rawRes,
+      `El código QR fue leído (${parsed.ip}:${parsed.port}), pero no se pudo conectar al PC.`
+    );
+
+    if (outcome.success) {
+      current.onClose();
+    } else {
+      setQrStatus(`QR leído (${displayTarget}), pero falló la conexión.`);
+      setError(outcome.message);
+      setCanSaveOffline(true);
+    }
+
+    return 'connected_or_failed';
+  };
 
   useEffect(() => {
     if (!isOpen) return;
 
     setError(null);
     setCanSaveOffline(false);
+    setScannedQrTarget(null);
+    setPastedManualFp(undefined);
+    setPastedManualHost(undefined);
 
     if (mode === 'edit' && editingProfile) {
       setProfileName(editingProfile.name);
       setProfileIcon(editingProfile.icon);
       setIp(editingProfile.ip);
       setPort(String(editingProfile.port || 5050));
-      setToken(editingProfile.token);
+      setToken(sanitizeTokenInput(editingProfile.token));
       setSelectedPc(null);
       setTab('manual');
     } else {
@@ -92,120 +222,234 @@ export default function PairingModal({
       setToken('');
       setSelectedPc(null);
       setTab('wifi');
-      runWifiDiscovery();
+      void runWifiDiscovery();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, mode, editingProfile?.id]);
 
-  // QR scanner lifecycle
+  // Hybrid QR scanner lifecycle (works in 100% of Android WebViews via jsQR + optional BarcodeDetector)
   useEffect(() => {
     if (!isOpen || tab !== 'qr') return;
 
     let stream: MediaStream | null = null;
     let active = true;
     let timerId: number | undefined;
+    let handlingQr = false;
+
+    const stopStreamTracks = () => {
+      active = false;
+      if (timerId) {
+        clearTimeout(timerId);
+        timerId = undefined;
+      }
+      stream?.getTracks().forEach((t) => t.stop());
+    };
+    stopCameraRef.current = stopStreamTracks;
 
     const startCamera = async () => {
+      setQrStatus('Iniciando cámara...');
       if (!navigator.mediaDevices?.getUserMedia) {
-        setQrStatus('Tu dispositivo no permite acceso directo a cámara aquí. Usa la pestaña Wi-Fi.');
-        return;
-      }
-      if (!window.BarcodeDetector) {
-        setQrStatus('Escáner nativo no disponible en este WebView. Usa la pestaña Wi-Fi (1 toque).');
+        setQrStatus(
+          'Tu dispositivo no permite acceso directo a la cámara aquí. Usa "Leer imagen QR" o la pestaña Wi-Fi.'
+        );
         return;
       }
 
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'environment' },
-          audio: false,
-        });
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: 'environment' },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            },
+            audio: false,
+          });
+        } catch {
+          // Fallback to minimal constraints for older Android WebView camera drivers
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: false,
+          });
+        }
+
         if (!active) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
+
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
         }
+
+        if (!canvasRef.current && typeof document !== 'undefined') {
+          canvasRef.current = document.createElement('canvas');
+        }
+
+        const nativeDetector: BarcodeDetectorLike | null =
+          await createNativeQrDetectorIfSupported();
+        if (!active) return;
+
         setQrStatus('Apunta al código QR de PC Remote Hub en tu PC');
 
-        const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
         const scanTick = async () => {
-          if (!active || !videoRef.current) return;
+          if (!active || handlingQr || !videoRef.current) return;
           try {
-            const codes = await detector.detect(videoRef.current);
-            if (codes.length > 0 && codes[0].rawValue) {
-              const parsed = parseQrPairingString(codes[0].rawValue);
-              if (parsed) {
-                active = false;
-                stream?.getTracks().forEach((t) => t.stop());
-                setConnecting(true);
-                const ok = await onConnect({
-                  id: mode === 'edit' ? editingProfile?.id : undefined,
-                  name: profileName.trim(),
-                  icon: profileIcon,
-                  ip: parsed.ip,
-                  port: parsed.port,
-                  token: parsed.token,
-                  hostname: parsed.hostname,
-                  certFingerprint: parsed.certFingerprint,
-                });
-                setConnecting(false);
-                if (ok) onClose();
-                else setError('El código QR fue leído, pero no se pudo conectar al PC.');
+            const rawCode = await decodeQrFromVideoElement(
+              videoRef.current,
+              canvasRef.current,
+              nativeDetector
+            );
+            if (rawCode && active) {
+              handlingQr = true;
+              const result = await processRawQrPayload(rawCode, stopStreamTracks);
+              if (result === 'invalid_qr') {
+                handlingQr = false;
+              } else {
                 return;
               }
             }
           } catch {
-            // Ignore frame errors
+            // Continue scanning next frame
+            handlingQr = false;
           }
+
           if (active) {
-            timerId = window.setTimeout(scanTick, 250);
+            timerId = window.setTimeout(scanTick, 200);
           }
         };
-        timerId = window.setTimeout(scanTick, 400);
+
+        timerId = window.setTimeout(scanTick, 250);
       } catch {
-        setQrStatus('Permiso de cámara denegado. Puedes usar la pestaña Wi-Fi.');
+        setQrStatus(
+          'Permiso de cámara denegado o cámara ocupada. Activa el permiso, sube una foto del QR o usa Wi-Fi.'
+        );
       }
     };
 
-    startCamera();
+    void startCamera();
 
     return () => {
-      active = false;
-      if (timerId) clearTimeout(timerId);
-      stream?.getTracks().forEach((t) => t.stop());
+      stopStreamTracks();
+      stopCameraRef.current = () => {};
     };
-  }, [isOpen, tab, mode, editingProfile?.id, profileName, profileIcon, onConnect, onClose]);
+    // Intentionally depends ONLY on [isOpen, tab, qrSessionKey] so parent re-renders
+    // or typing profile name/icon never kill the camera stream mid-scan.
+  }, [isOpen, tab, qrSessionKey]);
+
+  const handleQrImageSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setError(null);
+    setCanSaveOffline(false);
+    setQrStatus('Analizando imagen del código QR...');
+    const rawCode = await decodeQrFromImageFile(file);
+    if (!rawCode) {
+      setError('No se detectó ningún código QR nítido en la imagen seleccionada.');
+      setQrStatus('No se encontró un QR válido en la imagen.');
+      return;
+    }
+
+    await processRawQrPayload(rawCode, () => stopCameraRef.current());
+  };
+
+  const handleRestartQrScanner = () => {
+    setError(null);
+    setCanSaveOffline(false);
+    setScannedQrTarget(null);
+    setQrSessionKey((k) => k + 1);
+  };
 
   const runWifiDiscovery = async () => {
     setScanningWifi(true);
     setError(null);
     const pcs = await discoverPcsOnWifi(hintIp, Number(port) || 5050);
     setDiscovered(pcs);
-    if (pcs.length === 1) {
-      setSelectedPc(pcs[0]);
-      setIp(pcs[0].ip);
-      setPort(String(pcs[0].port));
-      if (!profileName.trim()) {
-        setProfileName(pcs[0].hostname);
-      }
+    if (pcs.length >= 1) {
+      setSelectedPc((prev) => {
+        const stillThere = prev ? pcs.find((p) => p.ip === prev.ip && p.port === prev.port) : null;
+        const chosen = stillThere || pcs[0];
+        setIp(chosen.ip);
+        setPort(String(chosen.port));
+        setProfileName((curName) => (curName.trim() ? curName : chosen.hostname));
+        return chosen;
+      });
     }
     setScanningWifi(false);
+  };
+
+  const applyManualSmartInput = (rawVal: string) => {
+    const parsed = parseManualConnectionInput(rawVal);
+    if (parsed?.ip) {
+      setIp(parsed.ip);
+      if (parsed.port) {
+        setPort(String(parsed.port));
+      }
+      if (parsed.token) {
+        setToken(parsed.token);
+      }
+      setPastedManualFp(parsed.certFingerprint);
+      setPastedManualHost(parsed.hostname);
+      if (parsed.hostname && !profileName.trim()) {
+        setProfileName(parsed.hostname);
+      }
+      setError(null);
+      return;
+    }
+    setIp(rawVal);
+    setPastedManualFp(undefined);
+    setPastedManualHost(undefined);
   };
 
   if (!isOpen) return null;
 
   const resolveFormTarget = () => {
+    if (tab === 'qr' && scannedQrTarget) {
+      return {
+        targetIp: scannedQrTarget.ip,
+        targetPort: scannedQrTarget.port,
+        targetHost: scannedQrTarget.hostname,
+        targetFingerprint: scannedQrTarget.certFingerprint,
+        cleanToken: scannedQrTarget.token,
+        unchangedCredentials: false,
+      };
+    }
+
     const targetIp = (tab === 'wifi' && selectedPc ? selectedPc.ip : ip).trim();
     const targetPort = tab === 'wifi' && selectedPc ? selectedPc.port : Number(port) || 5050;
+    const cleanToken = sanitizeTokenInput(token);
+
+    const unchangedCredentials = Boolean(
+      mode === 'edit' &&
+        editingProfile &&
+        editingProfile.ip === targetIp &&
+        editingProfile.port === targetPort &&
+        sanitizeTokenInput(editingProfile.token) === cleanToken
+    );
+
     const targetHost =
-      tab === 'wifi' && selectedPc ? selectedPc.hostname : editingProfile?.hostname;
+      tab === 'wifi' && selectedPc
+        ? selectedPc.hostname
+        : pastedManualHost || (unchangedCredentials ? editingProfile?.hostname : undefined);
+
+    // In Manual tab, only keep editingProfile.certFingerprint when credentials did NOT change;
+    // otherwise pass undefined (or pasted QR fp) so verifyConnection freshly probes rotated certs!
     const targetFingerprint =
-      tab === 'wifi' && selectedPc ? selectedPc.fingerprint : editingProfile?.certFingerprint;
-    const cleanToken = token.trim().toUpperCase();
-    return { targetIp, targetPort, targetHost, targetFingerprint, cleanToken };
+      tab === 'wifi' && selectedPc
+        ? selectedPc.fingerprint
+        : pastedManualFp || (unchangedCredentials ? editingProfile?.certFingerprint : undefined);
+
+    return {
+      targetIp,
+      targetPort,
+      targetHost,
+      targetFingerprint,
+      cleanToken,
+      unchangedCredentials,
+    };
   };
 
   const handleConnectSubmit = async (e: React.FormEvent) => {
@@ -213,27 +457,26 @@ export default function PairingModal({
     setError(null);
     setCanSaveOffline(false);
 
-    const { targetIp, targetPort, targetHost, targetFingerprint, cleanToken } = resolveFormTarget();
+    const {
+      targetIp,
+      targetPort,
+      targetHost,
+      targetFingerprint,
+      cleanToken,
+      unchangedCredentials,
+    } = resolveFormTarget();
 
     if (!targetIp) {
-      setError('Selecciona tu PC o ingresa la dirección IP.');
+      setError('Selecciona tu PC en la lista o ingresa su dirección IP.');
       return;
     }
     if (cleanToken.length !== 6) {
-      setError('Ingresa el Token de 6 caracteres que aparece junto al reloj de tu PC.');
+      setError('Ingresa el Token de 6 caracteres que aparece en la ventana de tu PC.');
       return;
     }
 
-    // Fast path when editing only name/icon of an existing profile (works even if PC is off)
-    const unchangedCredentials =
-      mode === 'edit' &&
-      editingProfile &&
-      editingProfile.ip === targetIp &&
-      editingProfile.port === targetPort &&
-      editingProfile.token === cleanToken;
-
     setConnecting(true);
-    const ok = await onConnect({
+    const rawRes = await onConnect({
       id: mode === 'edit' ? editingProfile?.id : undefined,
       name: profileName.trim(),
       icon: profileIcon,
@@ -242,20 +485,25 @@ export default function PairingModal({
       token: cleanToken,
       hostname: targetHost,
       certFingerprint: targetFingerprint,
-      skipVerify: Boolean(unchangedCredentials),
+      skipVerify: unchangedCredentials,
     });
     setConnecting(false);
 
-    if (ok) {
+    const outcome = normalizeConnectResult(
+      rawRes,
+      'No se pudo conectar ahora. Verifica el Token y el Wi-Fi, o guárdalo para después.'
+    );
+
+    if (outcome.success) {
       onClose();
     } else {
-      setError('No se pudo conectar ahora. Verifica el Token y el Wi-Fi, o guárdalo para después.');
+      setError(outcome.message);
       setCanSaveOffline(true);
     }
   };
 
   const handleSaveWithoutVerify = async () => {
-    const { targetIp, targetPort, targetHost, cleanToken } = resolveFormTarget();
+    const { targetIp, targetPort, targetHost, targetFingerprint, cleanToken } = resolveFormTarget();
     if (!targetIp || cleanToken.length !== 6) return;
     await onConnect({
       id: mode === 'edit' ? editingProfile?.id : undefined,
@@ -265,6 +513,7 @@ export default function PairingModal({
       port: targetPort,
       token: cleanToken,
       hostname: targetHost,
+      certFingerprint: targetFingerprint,
       skipVerify: true,
     });
     onClose();
@@ -350,8 +599,10 @@ export default function PairingModal({
           <button
             type="button"
             onClick={() => {
+              setError(null);
+              setCanSaveOffline(false);
               setTab('wifi');
-              if (discovered.length === 0 && !scanningWifi) runWifiDiscovery();
+              if (discovered.length === 0 && !scanningWifi) void runWifiDiscovery();
             }}
             className={`flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
               tab === 'wifi' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground'
@@ -362,7 +613,12 @@ export default function PairingModal({
           </button>
           <button
             type="button"
-            onClick={() => setTab('qr')}
+            onClick={() => {
+              setError(null);
+              setCanSaveOffline(false);
+              setScannedQrTarget(null);
+              setTab('qr');
+            }}
             className={`flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
               tab === 'qr' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground'
             }`}
@@ -372,7 +628,11 @@ export default function PairingModal({
           </button>
           <button
             type="button"
-            onClick={() => setTab('manual')}
+            onClick={() => {
+              setError(null);
+              setCanSaveOffline(false);
+              setTab('manual');
+            }}
             className={`flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
               tab === 'manual' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground'
             }`}
@@ -385,10 +645,72 @@ export default function PairingModal({
         {tab === 'qr' ? (
           <div className="space-y-3">
             <div className="relative aspect-square w-full max-h-60 rounded-2xl overflow-hidden bg-black border border-border flex items-center justify-center">
-              <video ref={videoRef} playsInline muted className="w-full h-full object-cover" />
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                className="w-full h-full object-cover"
+              />
               <div className="absolute inset-8 border-2 border-primary/70 rounded-2xl pointer-events-none" />
+              {connecting && (
+                <div className="absolute inset-0 bg-black/80 backdrop-blur-sm flex flex-col items-center justify-center gap-2.5 p-4 text-center">
+                  <RefreshCwIcon className="w-7 h-7 text-primary animate-spin" />
+                  <p className="text-xs font-semibold text-white">{qrStatus}</p>
+                </div>
+              )}
             </div>
+
             <p className="text-xs text-center text-muted-foreground">{qrStatus}</p>
+
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              onChange={(e) => void handleQrImageSelected(e)}
+              className="hidden"
+            />
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={connecting}
+                onClick={() => fileInputRef.current?.click()}
+                className="flex-1 py-2 px-3 rounded-xl text-xs font-semibold border border-border bg-background/60 text-foreground active:bg-muted disabled:opacity-40"
+              >
+                Leer imagen / captura QR
+              </button>
+              {scannedQrTarget && !connecting && (
+                <button
+                  type="button"
+                  onClick={handleRestartQrScanner}
+                  className="flex-1 py-2 px-3 rounded-xl text-xs font-semibold bg-primary text-primary-foreground active:brightness-90"
+                >
+                  Escanear otro QR
+                </button>
+              )}
+            </div>
+
+            {error && (
+              <div
+                className="p-3 rounded-xl bg-destructive/10 border border-destructive/30 space-y-2"
+                role="alert"
+              >
+                <div className="flex items-start gap-2 text-xs text-destructive">
+                  <AlertTriangleIcon className="w-4 h-4 flex-shrink-0 mt-0.5" />
+                  <span>{error}</span>
+                </div>
+                {canSaveOffline && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveWithoutVerify()}
+                    className="w-full py-2 rounded-lg text-xs font-semibold border border-border bg-card text-foreground active:bg-muted"
+                  >
+                    Guardar perfil sin conectar ahora
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         ) : (
           <form onSubmit={handleConnectSubmit} className="space-y-3.5">
@@ -400,7 +722,7 @@ export default function PairingModal({
                   </span>
                   <button
                     type="button"
-                    onClick={runWifiDiscovery}
+                    onClick={() => void runWifiDiscovery()}
                     disabled={scanningWifi}
                     className="inline-flex items-center gap-1 text-xs font-semibold text-primary"
                   >
@@ -411,7 +733,7 @@ export default function PairingModal({
 
                 {scanningWifi ? (
                   <div className="p-4 rounded-xl border border-border bg-background/40 text-center text-xs text-muted-foreground">
-                    Escaneando tu red local en busca de PC Remote Hub...
+                    Escaneando tu red Wi-Fi local en busca de PC Remote Hub...
                   </div>
                 ) : discovered.length === 0 ? (
                   <div className="p-4 rounded-xl border border-dashed border-border bg-background/30 text-center space-y-1">
@@ -419,13 +741,13 @@ export default function PairingModal({
                       No se detectó ningún PC automáticamente
                     </p>
                     <p className="text-[11px] text-muted-foreground">
-                      Verifica que PC Remote Hub esté abierto en Windows o usa la pestaña Manual.
+                      Verifica que PC Remote Hub esté abierto en Windows o usa Código QR / Manual.
                     </p>
                   </div>
                 ) : (
                   <div className="space-y-1.5 max-h-32 overflow-y-auto">
                     {discovered.map((pc) => {
-                      const active = selectedPc?.ip === pc.ip;
+                      const active = selectedPc?.ip === pc.ip && selectedPc?.port === pc.port;
                       return (
                         <button
                           key={`${pc.ip}:${pc.port}`}
@@ -458,32 +780,34 @@ export default function PairingModal({
                 )}
               </div>
             ) : (
-              <div className="grid grid-cols-3 gap-2.5">
-                <div className="col-span-2">
-                  <label className="block text-xs font-medium text-muted-foreground mb-1">
-                    Dirección IP
-                  </label>
-                  <input
-                    type="text"
-                    value={ip}
-                    onChange={(e) => setIp(e.target.value)}
-                    placeholder="192.168.0.10"
-                    autoComplete="off"
-                    spellCheck={false}
-                    className="w-full px-3.5 h-11 rounded-xl border border-border bg-input text-sm font-mono text-foreground"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-muted-foreground mb-1">
-                    Puerto
-                  </label>
-                  <input
-                    type="number"
-                    value={port}
-                    onChange={(e) => setPort(e.target.value)}
-                    placeholder="5050"
-                    className="w-full px-3 h-11 rounded-xl border border-border bg-input text-sm font-mono text-foreground"
-                  />
+              <div className="space-y-1.5">
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div className="col-span-2">
+                    <label className="block text-xs font-medium text-muted-foreground mb-1">
+                      Dirección IP (o pega datos copiados)
+                    </label>
+                    <input
+                      type="text"
+                      value={ip}
+                      onChange={(e) => applyManualSmartInput(e.target.value)}
+                      placeholder="192.168.0.10"
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="w-full px-3.5 h-11 rounded-xl border border-border bg-input text-sm font-mono text-foreground"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-muted-foreground mb-1">
+                      Puerto
+                    </label>
+                    <input
+                      type="number"
+                      value={port}
+                      onChange={(e) => setPort(e.target.value)}
+                      placeholder="5050"
+                      className="w-full px-3 h-11 rounded-xl border border-border bg-input text-sm font-mono text-foreground"
+                    />
+                  </div>
                 </div>
               </div>
             )}
@@ -496,9 +820,9 @@ export default function PairingModal({
                 <ShieldIcon className="w-4 h-4 text-muted-foreground absolute left-3.5 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
-                  maxLength={6}
+                  maxLength={16}
                   value={token}
-                  onChange={(e) => setToken(e.target.value.toUpperCase())}
+                  onChange={(e) => setToken(sanitizeTokenInput(e.target.value))}
                   placeholder="ABC234"
                   autoComplete="off"
                   spellCheck={false}
@@ -508,15 +832,18 @@ export default function PairingModal({
             </div>
 
             {error && (
-              <div className="p-3 rounded-xl bg-destructive/10 border border-destructive/30 space-y-2">
-                <div className="flex items-center gap-2 text-xs text-destructive">
-                  <AlertTriangleIcon className="w-4 h-4 flex-shrink-0" />
+              <div
+                className="p-3 rounded-xl bg-destructive/10 border border-destructive/30 space-y-2"
+                role="alert"
+              >
+                <div className="flex items-start gap-2 text-xs text-destructive">
+                  <AlertTriangleIcon className="w-4 h-4 flex-shrink-0 mt-0.5" />
                   <span>{error}</span>
                 </div>
                 {canSaveOffline && (
                   <button
                     type="button"
-                    onClick={handleSaveWithoutVerify}
+                    onClick={() => void handleSaveWithoutVerify()}
                     className="w-full py-2 rounded-lg text-xs font-semibold border border-border bg-card text-foreground active:bg-muted"
                   >
                     Guardar perfil sin conectar ahora

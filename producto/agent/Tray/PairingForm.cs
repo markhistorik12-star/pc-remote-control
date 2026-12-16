@@ -217,8 +217,11 @@ public class PairingForm : Form
         using var qrData = qrGen.CreateQrCode(payload, QRCodeGenerator.ECCLevel.M);
         using var qrCode = new QRCode(qrData);
 
+        var coreModules = Math.Max(21, qrData.ModuleMatrix.Count - 8);
+        var pixelsPerModule = Math.Max(3, 184 / coreModules);
+
         var oldQr = _qrBitmap;
-        _qrBitmap = qrCode.GetGraphic(10, Color.FromArgb(9, 9, 11), Color.White, false);
+        _qrBitmap = qrCode.GetGraphic(pixelsPerModule, Color.FromArgb(9, 9, 11), Color.White, drawQuietZones: false);
         oldQr?.Dispose();
 
         Invalidate();
@@ -349,7 +352,11 @@ public class PairingForm : Form
             var prevPixel = g.PixelOffsetMode;
             g.InterpolationMode = InterpolationMode.NearestNeighbor;
             g.PixelOffsetMode = PixelOffsetMode.Half;
-            g.DrawImage(_qrBitmap, new Rectangle(qrWhiteRect.X + 12, qrWhiteRect.Y + 12, 184, 184));
+            var drawW = Math.Min(192, _qrBitmap.Width);
+            var drawH = Math.Min(192, _qrBitmap.Height);
+            var drawX = qrWhiteRect.X + (qrWhiteRect.Width - drawW) / 2;
+            var drawY = qrWhiteRect.Y + (qrWhiteRect.Height - drawH) / 2;
+            g.DrawImage(_qrBitmap, new Rectangle(drawX, drawY, drawW, drawH));
             g.InterpolationMode = prevInterp;
             g.PixelOffsetMode = prevPixel;
         }

@@ -13,8 +13,9 @@ import DesktopViewerModal from './components/DesktopViewerModal';
 import FileTransferModal from './components/FileTransferModal';
 import UpdateModal, { UpdateBanner } from './components/UpdateModal';
 import ProfileAvatar, { ProfileIconGlyph } from './components/ProfileAvatar';
+import { Capacitor } from '@capacitor/core';
 import { checkAppUpdate, type AppUpdateInfo } from './services/updater';
-import { pinHostCertificate } from './services/tlsTrust';
+import { pinHostCertificate, probeLanPcTls } from './services/tlsTrust';
 import { useSettings, type DeviceProfile } from './hooks/useSettings';
 import { useTheme } from './hooks/useTheme';
 import {
@@ -159,6 +160,17 @@ export default function App() {
 
       let targetIp = profile.ip;
       let targetPort = profile.port;
+      let newlyProbedFp: string | undefined;
+
+      // Allow initial TOFU TLS pin for profiles that were saved offline without a fingerprint yet
+      if (!profile.certFingerprint && Capacitor.isNativePlatform()) {
+        const probed = await probeLanPcTls(targetIp, targetPort, true, undefined, 3000);
+        if (seq !== syncSeqRef.current) return;
+        if (probed.found && probed.fingerprint) {
+          newlyProbedFp = probed.fingerprint;
+        }
+      }
+
       let health = await checkHealth(targetIp, targetPort, profile.token);
       if (seq !== syncSeqRef.current) return;
 
@@ -238,7 +250,7 @@ export default function App() {
         setApps(selected.apps);
         updateProfileMeta(profile.id, {
           hostname: health.hostname || profile.hostname,
-          certFingerprint: health.fingerprint || profile.certFingerprint,
+          certFingerprint: health.fingerprint || newlyProbedFp || profile.certFingerprint,
           proofKey: health.proofKey || profile.proofKey,
           cachedApps: stripRunningFlags(selected.apps),
           lastConnectedAt: Date.now(),
@@ -246,11 +258,12 @@ export default function App() {
       } else if (
         (health.hostname && health.hostname !== profile.hostname) ||
         (health.proofKey && health.proofKey !== profile.proofKey) ||
-        (health.fingerprint && health.fingerprint !== profile.certFingerprint)
+        ((health.fingerprint || newlyProbedFp) &&
+          (health.fingerprint || newlyProbedFp) !== profile.certFingerprint)
       ) {
         updateProfileMeta(profile.id, {
           hostname: health.hostname || profile.hostname,
-          certFingerprint: health.fingerprint || profile.certFingerprint,
+          certFingerprint: health.fingerprint || newlyProbedFp || profile.certFingerprint,
           proofKey: health.proofKey || profile.proofKey,
           lastConnectedAt: Date.now(),
         });
@@ -389,8 +402,51 @@ export default function App() {
     showToast(`Perfil "${profile.name}" eliminado`, 'success');
   };
 
-  const handlePairingSubmit = async (payload: PairingSubmitPayload): Promise<boolean> => {
-    if (payload.skipVerify) {
+  const closePairingModal = useCallback(() => {
+    setPairingState((prev) => ({ ...prev, open: false, editingProfile: null }));
+  }, []);
+
+  const handlePairingSubmit = useCallback(
+    async (payload: PairingSubmitPayload): Promise<{ success: boolean; message: string }> => {
+      if (payload.skipVerify) {
+        if (payload.certFingerprint) {
+          await pinHostCertificate(payload.ip, payload.certFingerprint);
+        }
+        const saved = upsertProfile({
+          id: payload.id,
+          name: payload.name,
+          icon: payload.icon,
+          ip: payload.ip,
+          port: payload.port,
+          token: payload.token,
+          hostname: payload.hostname,
+          certFingerprint: payload.certFingerprint,
+        });
+        const msg = `Perfil "${saved.name}" guardado`;
+        showToast(msg, 'success');
+        return { success: true, message: msg };
+      }
+
+      const res = await verifyConnection(
+        payload.ip,
+        payload.port,
+        payload.token,
+        payload.certFingerprint
+      );
+      if (!res.success) {
+        const failMsg =
+          res.message ||
+          'No se pudo conectar con el PC. Verifica que esté encendido y en el mismo Wi-Fi.';
+        showToast(failMsg, 'error');
+        return { success: false, message: failMsg };
+      }
+
+      const resolvedHost = res.hostname || payload.hostname || '';
+      const resolvedFp = res.fingerprint || payload.certFingerprint;
+      if (resolvedFp) {
+        await pinHostCertificate(payload.ip, resolvedFp);
+      }
+
       const saved = upsertProfile({
         id: payload.id,
         name: payload.name,
@@ -398,41 +454,38 @@ export default function App() {
         ip: payload.ip,
         port: payload.port,
         token: payload.token,
-        hostname: payload.hostname,
-        certFingerprint: payload.certFingerprint,
+        hostname: resolvedHost,
+        certFingerprint: resolvedFp,
+        proofKey: res.proofKey,
       });
-      showToast(`Perfil "${saved.name}" guardado`, 'success');
-      return true;
-    }
 
-    const res = await verifyConnection(payload.ip, payload.port, payload.token, payload.certFingerprint);
-    if (!res.success) {
-      return false;
-    }
+      const willEffectAutoRefresh =
+        activeProfile?.id !== saved.id ||
+        activeProfile?.ip !== saved.ip ||
+        activeProfile?.port !== saved.port ||
+        activeProfile?.token !== saved.token;
 
-    const resolvedHost = res.hostname || payload.hostname || '';
-    const saved = upsertProfile({
-      id: payload.id,
-      name: payload.name,
-      icon: payload.icon,
-      ip: payload.ip,
-      port: payload.port,
-      token: payload.token,
-      hostname: resolvedHost,
-      certFingerprint: res.fingerprint || payload.certFingerprint,
-      proofKey: res.proofKey,
-    });
+      setConnectionStatus('connected');
+      setProfileStatuses((prev) => ({ ...prev, [saved.id]: 'online' }));
+      const okMsg = res.message || `Conectado a ${saved.name}`;
+      showToast(okMsg, 'success');
 
-    setConnectionStatus('connected');
-    showToast(res.message || `Conectado a ${saved.name}`, 'success');
+      if (!willEffectAutoRefresh) {
+        void refreshAppsAndHealth(saved);
+      }
 
-    const selected = await getSelectedApps(saved.ip, saved.port, saved.token);
-    if (selected.success) {
-      setApps(selected.apps);
-      updateProfileMeta(saved.id, { cachedApps: stripRunningFlags(selected.apps) });
-    }
-    return true;
-  };
+      return { success: true, message: okMsg };
+    },
+    [
+      activeProfile?.id,
+      activeProfile?.ip,
+      activeProfile?.port,
+      activeProfile?.token,
+      refreshAppsAndHealth,
+      showToast,
+      upsertProfile,
+    ]
+  );
 
   const executePowerAction = async (action: 'shutdown' | 'restart' | 'lock' | 'suspend') => {
     if (!activeProfile) return;
@@ -933,9 +986,7 @@ export default function App() {
           mode={pairingState.mode}
           editingProfile={pairingState.editingProfile}
           hintIp={activeProfile?.ip}
-          onClose={() =>
-            setPairingState((prev) => ({ ...prev, open: false, editingProfile: null }))
-          }
+          onClose={closePairingModal}
           onConnect={handlePairingSubmit}
         />
 
@@ -1041,7 +1092,7 @@ export default function App() {
         )}
 
         {toast && (
-          <div className="fixed bottom-4 left-4 right-4 sm:left-auto sm:right-4 z-50 flex justify-center sm:justify-end pointer-events-none">
+          <div className="fixed bottom-4 left-4 right-4 sm:left-auto sm:right-4 z-[70] flex justify-center sm:justify-end pointer-events-none">
             <div
               className={`pointer-events-auto flex items-center gap-3 px-4 py-3 rounded-xl shadow-xl max-w-sm w-full border ${
                 toast.type === 'success'

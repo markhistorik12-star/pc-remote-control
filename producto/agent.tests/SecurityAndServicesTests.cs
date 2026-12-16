@@ -670,4 +670,61 @@ public sealed class SecurityAndServicesTests : IDisposable
         ctx.Response.Body = new MemoryStream();
         return ctx;
     }
+
+    [Fact]
+    public void SelectPrimaryLanIp_PrefersPhysicalPrivateLanWithGatewayOverVpnAndVirtualAdapters()
+    {
+        var candidates = new[]
+        {
+            new AgentConfigService.LanAdapterCandidate(
+                Name: "Tailscale",
+                Description: "Tailscale Tunnel",
+                InterfaceType: System.Net.NetworkInformation.NetworkInterfaceType.Tunnel,
+                HasIpv4Gateway: true,
+                Ipv4Addresses: ["100.92.14.8"]),
+            new AgentConfigService.LanAdapterCandidate(
+                Name: "Radmin VPN",
+                Description: "Famatech Radmin VPN Ethernet Adapter",
+                InterfaceType: System.Net.NetworkInformation.NetworkInterfaceType.Ethernet,
+                HasIpv4Gateway: true,
+                Ipv4Addresses: ["26.44.12.9"]),
+            new AgentConfigService.LanAdapterCandidate(
+                Name: "VMware Network Adapter VMnet8",
+                Description: "VMware Virtual Ethernet Adapter for VMnet8",
+                InterfaceType: System.Net.NetworkInformation.NetworkInterfaceType.Ethernet,
+                HasIpv4Gateway: false,
+                Ipv4Addresses: ["192.168.152.1"]),
+            new AgentConfigService.LanAdapterCandidate(
+                Name: "Wi-Fi",
+                Description: "Intel(R) Wi-Fi 6 AX201 160MHz",
+                InterfaceType: System.Net.NetworkInformation.NetworkInterfaceType.Wireless80211,
+                HasIpv4Gateway: true,
+                Ipv4Addresses: ["192.168.0.11"]),
+        };
+
+        var chosen = AgentConfigService.SelectPrimaryLanIp(candidates);
+        Assert.Equal("192.168.0.11", chosen);
+    }
+
+    [Fact]
+    public void QrPairingPayload_WithSha256Fingerprint_RendersExactIntegerModuleBitmapWithinTile()
+    {
+        var fp = new string('A', 64);
+        var payload = $"pcremote://pair?ip=192.168.0.11&port=5050&token=4AU75D&name=LAPTOP-VM12345&fp={fp}";
+
+        using var qrGen = new QRCoder.QRCodeGenerator();
+        using var qrData = qrGen.CreateQrCode(payload, QRCoder.QRCodeGenerator.ECCLevel.M);
+        using var qrCode = new QRCoder.QRCode(qrData);
+
+        var coreModules = Math.Max(21, qrData.ModuleMatrix.Count - 8);
+        var pixelsPerModule = Math.Max(3, 184 / coreModules);
+        using var bmp = qrCode.GetGraphic(pixelsPerModule, System.Drawing.Color.FromArgb(9, 9, 11), System.Drawing.Color.White, drawQuietZones: false);
+
+        // Bitmap width/height must be an exact integer multiple of coreModules (zero fractional resampling!)
+        Assert.Equal(coreModules * pixelsPerModule, bmp.Width);
+        Assert.Equal(coreModules * pixelsPerModule, bmp.Height);
+        // Fits comfortably inside the 208x208 white tile leaving >= 4 modules of pure white quiet zone on all sides
+        Assert.True(bmp.Width <= 184, $"Expected QR bitmap <= 184px inside 208px white tile, got {bmp.Width}px");
+        Assert.True((208 - bmp.Width) / 2 >= 4 * pixelsPerModule);
+    }
 }

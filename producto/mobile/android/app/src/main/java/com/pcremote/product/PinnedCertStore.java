@@ -24,7 +24,9 @@ import javax.net.ssl.X509TrustManager;
 public final class PinnedCertStore {
     private static final String PREFS_NAME = "pcremote_tls_pins_v1";
     private static final Pattern HEX64 = Pattern.compile("^[0-9A-F]{64}$");
+    private static final long TRANSIENT_PIN_GRACE_MS = 15_000L;
     private static final ConcurrentHashMap<String, String> MEMORY_PINS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Long> RECENT_PIN_TIMESTAMPS = new ConcurrentHashMap<>();
     private static volatile boolean loaded = false;
 
     private PinnedCertStore() {}
@@ -82,12 +84,28 @@ public final class PinnedCertStore {
         if (!isPrivateLanHost(cleanHost) || cleanFp == null) return;
 
         MEMORY_PINS.put(cleanHost, cleanFp);
+        RECENT_PIN_TIMESTAMPS.put(cleanHost, System.currentTimeMillis());
         SharedPreferences prefs = ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         prefs.edit().putString(cleanHost, cleanFp).apply();
     }
 
     public static void replaceAllPins(Context ctx, Map<String, String> pins) {
         ensureLoaded(ctx);
+        long now = System.currentTimeMillis();
+        Map<String, String> recentInFlight = new java.util.HashMap<>();
+        for (Map.Entry<String, Long> tsEntry : RECENT_PIN_TIMESTAMPS.entrySet()) {
+            String host = tsEntry.getKey();
+            Long pinnedAt = tsEntry.getValue();
+            if (pinnedAt != null && (now - pinnedAt) < TRANSIENT_PIN_GRACE_MS) {
+                String existingFp = MEMORY_PINS.get(host);
+                if (existingFp != null) {
+                    recentInFlight.put(host, existingFp);
+                }
+            } else {
+                RECENT_PIN_TIMESTAMPS.remove(host);
+            }
+        }
+
         SharedPreferences prefs = ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         SharedPreferences.Editor editor = prefs.edit().clear();
         MEMORY_PINS.clear();
@@ -102,6 +120,14 @@ public final class PinnedCertStore {
                 }
             }
         }
+
+        // Explicit pinHost() calls from an active pairing flow (last 15s) take precedence over
+        // stale React profile snapshots so re-pairing a PC after TLS cert rotation never races.
+        for (Map.Entry<String, String> entry : recentInFlight.entrySet()) {
+            MEMORY_PINS.put(entry.getKey(), entry.getValue());
+            editor.putString(entry.getKey(), entry.getValue());
+        }
+
         editor.apply();
     }
 
