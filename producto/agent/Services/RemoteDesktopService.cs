@@ -201,6 +201,35 @@ public sealed class RemoteDesktopService
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetDC(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+    private const int SRCCOPY = 0x00CC0020;
+    private const int STRETCH_DELETESCANS = 3; // COLORONCOLOR (fast GPU/DWM blit)
+    private const int STRETCH_HALFTONE = 4;
+
+    [DllImport("gdi32.dll", SetLastError = true)]
+    private static extern bool BitBlt(
+        IntPtr hdcDest, int xDest, int yDest, int width, int height,
+        IntPtr hdcSrc, int xSrc, int ySrc, int rop);
+
+    [DllImport("gdi32.dll", SetLastError = true)]
+    private static extern bool StretchBlt(
+        IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest,
+        IntPtr hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, int rop);
+
+    [DllImport("gdi32.dll")]
+    private static extern int SetStretchBltMode(IntPtr hdc, int mode);
+
+    [DllImport("winmm.dll")]
+    private static extern uint timeBeginPeriod(uint uPeriod);
+
+    [DllImport("winmm.dll")]
+    private static extern uint timeEndPeriod(uint uPeriod);
+
     #endregion
 
     public IReadOnlyList<MonitorInfoDto> GetMonitors()
@@ -420,31 +449,66 @@ public sealed class RemoteDesktopService
                 }
             }, ct);
 
-            using var session = new DesktopCaptureSession();
-            var sw = new System.Diagnostics.Stopwatch();
-            var lastSentSw = System.Diagnostics.Stopwatch.StartNew();
-
-            while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
+            // Enable 1 ms Windows timer resolution only while actively streaming for accurate 30–60 FPS pacing
+            bool highResTimerEnabled = timeBeginPeriod(1) == 0;
+            try
             {
-                sw.Restart();
+                using var session = new DesktopCaptureSession();
+                var sw = new System.Diagnostics.Stopwatch();
+                var lastSentSw = System.Diagnostics.Stopwatch.StartNew();
+                var monitorRefreshSw = System.Diagnostics.Stopwatch.StartNew();
+                var cachedMonitors = GetMonitors();
 
-                var monitors = GetMonitors();
-                var currentMon = monitors[Math.Clamp(Volatile.Read(ref monitorIdx), 0, monitors.Count - 1)];
-                var currentQuality = Volatile.Read(ref quality);
-                var currentMaxW = Volatile.Read(ref maxWidth);
-                bool mustSend = Interlocked.Exchange(ref forceKeyframe, 0) == 1 || lastSentSw.ElapsedMilliseconds >= 3000;
+                Task pendingSend = Task.CompletedTask;
+                int bufferSlot = 0;
 
-                if (session.TryCaptureJpeg(currentMon, currentMaxW, currentQuality, mustSend, out var jpegSegment))
+                while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
                 {
-                    await ws.SendAsync(jpegSegment, WebSocketMessageType.Binary, endOfMessage: true, ct);
-                    lastSentSw.Restart();
+                    sw.Restart();
+
+                    if (monitorRefreshSw.ElapsedMilliseconds >= 2000 || cachedMonitors.Count == 0)
+                    {
+                        cachedMonitors = GetMonitors();
+                        monitorRefreshSw.Restart();
+                    }
+
+                    var currentMon = cachedMonitors[Math.Clamp(Volatile.Read(ref monitorIdx), 0, cachedMonitors.Count - 1)];
+                    var currentQuality = Volatile.Read(ref quality);
+                    var currentMaxW = Volatile.Read(ref maxWidth);
+                    bool mustSend = Interlocked.Exchange(ref forceKeyframe, 0) == 1 || lastSentSw.ElapsedMilliseconds >= 3000;
+
+                    if (session.TryCaptureJpeg(currentMon, currentMaxW, currentQuality, mustSend, bufferSlot, out var jpegSegment))
+                    {
+                        // Wait for previous frame's network send (if still in flight) before launching the new send
+                        if (!pendingSend.IsCompleted)
+                        {
+                            await pendingSend;
+                        }
+                        if (ws.State != WebSocketState.Open || ct.IsCancellationRequested) break;
+
+                        pendingSend = ws.SendAsync(jpegSegment, WebSocketMessageType.Binary, endOfMessage: true, ct);
+                        bufferSlot ^= 1;
+                        lastSentSw.Restart();
+                    }
+
+                    var targetIntervalMs = 1000 / Math.Max(4, Volatile.Read(ref fps));
+                    var remainingMs = targetIntervalMs - (int)sw.ElapsedMilliseconds;
+                    if (remainingMs > 1)
+                    {
+                        await Task.Delay(remainingMs, ct);
+                    }
                 }
 
-                var targetIntervalMs = 1000 / Math.Max(4, Volatile.Read(ref fps));
-                var remainingMs = targetIntervalMs - (int)sw.ElapsedMilliseconds;
-                if (remainingMs > 1)
+                if (!pendingSend.IsCompleted)
                 {
-                    await Task.Delay(remainingMs, ct);
+                    try { await pendingSend; } catch { }
+                }
+            }
+            finally
+            {
+                if (highResTimerEnabled)
+                {
+                    timeEndPeriod(1);
                 }
             }
 
@@ -649,69 +713,80 @@ public sealed class RemoteDesktopService
 
     private sealed class DesktopCaptureSession : IDisposable
     {
-        private Bitmap? _sourceBmp;
-        private Bitmap? _scaledBmp;
+        private Bitmap? _targetBmp;
         private EncoderParameters? _encoderParams;
         private long _lastQuality = -1;
-        private readonly MemoryStream _jpegBuffer = new(131072);
-        private byte[]? _currFrameBytes;
-        private byte[]? _prevFrameBytes;
+        private readonly MemoryStream[] _jpegBuffers = [new MemoryStream(131072), new MemoryStream(131072)];
+        private ulong _prevHashA;
+        private ulong _prevHashB;
         private int _prevW;
         private int _prevH;
         private int _prevQuality = -1;
         private bool _hasPrevFrame;
 
-        public bool TryCaptureJpeg(MonitorInfoDto mon, int maxWidth, int quality, bool forceKeyframe, out ArraySegment<byte> jpegSegment)
+        public bool TryCaptureJpeg(
+            MonitorInfoDto mon,
+            int maxWidth,
+            int quality,
+            bool forceKeyframe,
+            int bufferSlot,
+            out ArraySegment<byte> jpegSegment)
         {
             jpegSegment = default;
             try
             {
                 int srcW = Math.Max(1, mon.Width);
                 int srcH = Math.Max(1, mon.Height);
+                int outW = srcW > maxWidth ? maxWidth : srcW;
+                int outH = srcW > maxWidth
+                    ? Math.Max(1, (int)Math.Round((double)srcH * maxWidth / srcW))
+                    : srcH;
 
-                if (_sourceBmp == null || _sourceBmp.Width != srcW || _sourceBmp.Height != srcH)
+                if (_targetBmp == null || _targetBmp.Width != outW || _targetBmp.Height != outH)
                 {
-                    _sourceBmp?.Dispose();
-                    _sourceBmp = new Bitmap(srcW, srcH, PixelFormat.Format24bppRgb);
+                    _targetBmp?.Dispose();
+                    _targetBmp = new Bitmap(outW, outH, PixelFormat.Format24bppRgb);
                     _hasPrevFrame = false;
                 }
 
-                using (var g = Graphics.FromImage(_sourceBmp))
+                // Single-pass Win32 BitBlt/StretchBlt directly into target size (avoids double copy & GDI+ CPU scale)
+                using (var g = Graphics.FromImage(_targetBmp))
                 {
-                    g.CopyFromScreen(mon.X, mon.Y, 0, 0, new Size(srcW, srcH), CopyPixelOperation.SourceCopy);
-                    DrawLiveCursor(g, mon);
-                }
-
-                Bitmap bmpToEncode = _sourceBmp;
-                if (srcW > maxWidth)
-                {
-                    int outW = maxWidth;
-                    int outH = Math.Max(1, (int)Math.Round((double)srcH * maxWidth / srcW));
-                    if (_scaledBmp == null || _scaledBmp.Width != outW || _scaledBmp.Height != outH)
+                    IntPtr destHdc = g.GetHdc();
+                    IntPtr screenHdc = GetDC(IntPtr.Zero);
+                    try
                     {
-                        _scaledBmp?.Dispose();
-                        _scaledBmp = new Bitmap(outW, outH, PixelFormat.Format24bppRgb);
-                        _hasPrevFrame = false;
+                        if (screenHdc != IntPtr.Zero)
+                        {
+                            if (outW == srcW && outH == srcH)
+                            {
+                                BitBlt(destHdc, 0, 0, outW, outH, screenHdc, mon.X, mon.Y, SRCCOPY);
+                            }
+                            else
+                            {
+                                SetStretchBltMode(destHdc, quality >= 72 ? STRETCH_HALFTONE : STRETCH_DELETESCANS);
+                                StretchBlt(destHdc, 0, 0, outW, outH, screenHdc, mon.X, mon.Y, srcW, srcH, SRCCOPY);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (screenHdc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, screenHdc);
+                        g.ReleaseHdc(destHdc);
                     }
 
-                    using (var sg = Graphics.FromImage(_scaledBmp))
-                    {
-                        sg.CompositingMode = CompositingMode.SourceCopy;
-                        sg.InterpolationMode = InterpolationMode.Bilinear;
-                        sg.PixelOffsetMode = PixelOffsetMode.HighSpeed;
-                        sg.DrawImage(_sourceBmp, 0, 0, outW, outH);
-                    }
-                    bmpToEncode = _scaledBmp;
+                    DrawLiveCursor(g, mon, outW, outH);
                 }
 
-                // Smart power-saving frame-diff check: skip JPEG compression & WS send if pixels are identical
-                if (IsSameAsPreviousFrame(bmpToEncode, quality, forceKeyframe))
+                // Zero-copy 128-bit unmanaged frame hash: skip JPEG encode & WS send when pixels are identical
+                if (IsSameAsPreviousFrame(_targetBmp, quality, forceKeyframe))
                 {
                     return false;
                 }
 
-                _jpegBuffer.Position = 0;
-                _jpegBuffer.SetLength(0);
+                var jpegBuffer = _jpegBuffers[bufferSlot & 1];
+                jpegBuffer.Position = 0;
+                jpegBuffer.SetLength(0);
 
                 if (JpegEncoder != null)
                 {
@@ -722,14 +797,14 @@ public sealed class RemoteDesktopService
                         _encoderParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
                         _lastQuality = quality;
                     }
-                    bmpToEncode.Save(_jpegBuffer, JpegEncoder, _encoderParams);
+                    _targetBmp.Save(jpegBuffer, JpegEncoder, _encoderParams);
                 }
                 else
                 {
-                    bmpToEncode.Save(_jpegBuffer, ImageFormat.Jpeg);
+                    _targetBmp.Save(jpegBuffer, ImageFormat.Jpeg);
                 }
 
-                return _jpegBuffer.TryGetBuffer(out jpegSegment) && jpegSegment.Count > 0;
+                return jpegBuffer.TryGetBuffer(out jpegSegment) && jpegSegment.Count > 0;
             }
             catch
             {
@@ -737,35 +812,39 @@ public sealed class RemoteDesktopService
             }
         }
 
-        private bool IsSameAsPreviousFrame(Bitmap bmp, int quality, bool forceKeyframe)
+        private unsafe bool IsSameAsPreviousFrame(Bitmap bmp, int quality, bool forceKeyframe)
         {
             var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
             var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
             try
             {
                 int byteLen = Math.Abs(data.Stride) * data.Height;
-                if (_currFrameBytes == null || _currFrameBytes.Length != byteLen)
-                {
-                    _currFrameBytes = new byte[byteLen];
-                    _prevFrameBytes = new byte[byteLen];
-                    _hasPrevFrame = false;
-                }
+                ulong hashA = 14695981039346656037UL;
+                ulong hashB = 1099511628211UL;
 
-                Marshal.Copy(data.Scan0, _currFrameBytes, 0, byteLen);
+                // Scan unmanaged memory directly in 64-bit words (zero Marshal.Copy allocation/overhead)
+                int qwordCount = byteLen >> 3;
+                var words = new ReadOnlySpan<ulong>((void*)data.Scan0, qwordCount);
+                for (int i = 0; i < words.Length; i++)
+                {
+                    ulong w = words[i];
+                    hashA = (hashA ^ w) * 1099511628211UL;
+                    hashB = (hashB ^ (w >> 32) ^ (w << 32)) * 1099511628211UL;
+                }
 
                 if (!forceKeyframe &&
                     _hasPrevFrame &&
                     _prevW == bmp.Width &&
                     _prevH == bmp.Height &&
                     _prevQuality == quality &&
-                    _prevFrameBytes != null &&
-                    AreFramesIdentical(_prevFrameBytes, _currFrameBytes))
+                    _prevHashA == hashA &&
+                    _prevHashB == hashB)
                 {
                     return true;
                 }
 
-                // Swap buffers in O(1) without allocating
-                (_prevFrameBytes, _currFrameBytes) = (_currFrameBytes, _prevFrameBytes);
+                _prevHashA = hashA;
+                _prevHashB = hashB;
                 _prevW = bmp.Width;
                 _prevH = bmp.Height;
                 _prevQuality = quality;
@@ -778,7 +857,7 @@ public sealed class RemoteDesktopService
             }
         }
 
-        private static void DrawLiveCursor(Graphics g, MonitorInfoDto mon)
+        private static void DrawLiveCursor(Graphics g, MonitorInfoDto mon, int outW, int outH)
         {
             var ci = new CURSORINFO { cbSize = Marshal.SizeOf<CURSORINFO>() };
             if (!GetCursorInfo(ref ci) || (ci.flags & CURSOR_SHOWING) == 0 || ci.hCursor == IntPtr.Zero)
@@ -789,10 +868,13 @@ public sealed class RemoteDesktopService
             if (relX < -32 || relY < -32 || relX > mon.Width + 32 || relY > mon.Height + 32)
                 return;
 
+            int drawX = mon.Width > 0 ? (int)Math.Round((double)relX * outW / mon.Width) : relX;
+            int drawY = mon.Height > 0 ? (int)Math.Round((double)relY * outH / mon.Height) : relY;
+
             IntPtr hdc = g.GetHdc();
             try
             {
-                DrawIcon(hdc, relX, relY, ci.hCursor);
+                DrawIcon(hdc, drawX, drawY, ci.hCursor);
             }
             finally
             {
@@ -802,12 +884,10 @@ public sealed class RemoteDesktopService
 
         public void Dispose()
         {
-            _sourceBmp?.Dispose();
-            _scaledBmp?.Dispose();
+            _targetBmp?.Dispose();
             _encoderParams?.Dispose();
-            _jpegBuffer.Dispose();
-            _currFrameBytes = null;
-            _prevFrameBytes = null;
+            _jpegBuffers[0].Dispose();
+            _jpegBuffers[1].Dispose();
             _hasPrevFrame = false;
         }
     }

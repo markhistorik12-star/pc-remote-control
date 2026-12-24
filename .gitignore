@@ -6,11 +6,6 @@
 !.gitattributes
 !.github/
 !/README.md
-!/TokenVerifier.cs
-!/scripts/
-!/backend/
-!/src/
-!/TokenVerifier/
 
 # Opcional: descomenta si quieres subir configuración de VS Code o plantilla env
 # !.vscode/

@@ -74,7 +74,7 @@ describe('FileTransferModal', () => {
     expect(screen.queryByText('Proyecto')).toBeNull();
   });
 
-  it('supports PC-to-PC bridge tab with 20 MB limit and profile swapping', async () => {
+  it('supports PC-to-PC bridge tab with 1 GB limit and profile swapping', async () => {
     const profiles: DeviceProfile[] = [
       { id: 'pc1', name: 'PC Personal', icon: 'desktop', ip: '192.168.0.10', port: 5050, token: 'AAA111' },
       { id: 'pc2', name: 'Notebook', icon: 'laptop', ip: '192.168.0.20', port: 5050, token: 'BBB222' },
@@ -90,17 +90,17 @@ describe('FileTransferModal', () => {
         currentPath: '',
         entries: [
           {
-            name: 'foto.png',
-            relativePath: 'foto.png',
-            isDirectory: false,
-            size: 5 * 1024 * 1024, // 5 MB (allowed)
-            modifiedAt: Date.now(),
-          },
-          {
             name: 'video-4k.mp4',
             relativePath: 'video-4k.mp4',
             isDirectory: false,
-            size: 25 * 1024 * 1024, // 25 MB (blocked > 20 MB)
+            size: 650 * 1024 * 1024, // 650 MB (now allowed up to 1 GB!)
+            modifiedAt: Date.now(),
+          },
+          {
+            name: 'imagen-iso.iso',
+            relativePath: 'imagen-iso.iso',
+            isDirectory: false,
+            size: 1300 * 1024 * 1024, // 1.3 GB (blocked > 1 GB)
             modifiedAt: Date.now(),
           },
         ],
@@ -126,16 +126,18 @@ describe('FileTransferModal', () => {
       />
     );
 
+    expect(screen.getByText(/hasta 1 GB c\/u/i)).toBeTruthy();
+
     fireEvent.click(screen.getByText('⇄ PC a PC'));
     expect(onSyncProfiles).toHaveBeenCalled();
 
     await waitFor(() => {
-      expect(screen.getByText('foto.png')).toBeTruthy();
       expect(screen.getByText('video-4k.mp4')).toBeTruthy();
+      expect(screen.getByText('imagen-iso.iso')).toBeTruthy();
     });
 
     const passBtn = screen.getByText('Pasar →') as HTMLButtonElement;
-    const tooLargeBtn = screen.getByText('> 20 MB') as HTMLButtonElement;
+    const tooLargeBtn = screen.getByText('> 1 GB') as HTMLButtonElement;
     expect(passBtn.disabled).toBe(false);
     expect(tooLargeBtn.disabled).toBe(true);
 

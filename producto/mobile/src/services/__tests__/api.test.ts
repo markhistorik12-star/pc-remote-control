@@ -1,10 +1,14 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { Capacitor } from '@capacitor/core';
 import {
+  MAX_FILE_TRANSFER_BYTES,
+  BRIDGE_MAX_BYTES,
   isValidTargetEndpoint,
   parseQrPairingString,
   parseManualConnectionInput,
   sanitizeTokenInput,
   discoverPcsOnWifi,
+  uploadFileToPc,
   getAppIconUrl,
   getDesktopWsUrl,
   getFileDownloadUrl,
@@ -238,5 +242,66 @@ describe('API Security & Validation', () => {
     expect(probedUrls.some((u) => u.includes('192.168.68.105:'))).toBe(false);
     // Found on non-hardcoded 192.168.68.x mesh subnet in first wave!
     expect(probedUrls[0]).toContain('192.168.68.');
+  });
+
+  it('enforces 1 GB transfer limit and streams multi-megabyte native uploads in 4 MB chunks', async () => {
+    expect(MAX_FILE_TRANSFER_BYTES).toBe(1024 * 1024 * 1024);
+    expect(BRIDGE_MAX_BYTES).toBe(1024 * 1024 * 1024);
+
+    // Rejects > 1 GB before making network calls
+    const oversizedMock = { size: MAX_FILE_TRANSFER_BYTES + 1, name: 'too-big.iso' } as File;
+    const rejected = await uploadFileToPc('192.168.0.10', 5050, 'ABC234', oversizedMock);
+    expect(rejected.success).toBe(false);
+    expect(rejected.message).toMatch(/1 GB/);
+
+    // Simulate 9 MB file on native Android -> must split into 3 chunks (4 MB + 4 MB + 1 MB)
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    const reqJsonSpy = vi
+      .spyOn(tlsTrust, 'nativePinnedRequestJson')
+      .mockImplementation(async ({ endpoint }) => {
+        if (endpoint === '/api/files/upload/init') {
+          return {
+            status: 200,
+            body: JSON.stringify({ success: true, uploadId: '0123456789abcdef0123456789abcdef' }),
+          };
+        }
+        if (endpoint === '/api/files/upload/complete') {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              success: true,
+              message: 'Guardado en el PC: clip.mp4',
+              fileName: 'clip.mp4',
+              size: 9 * 1024 * 1024,
+            }),
+          };
+        }
+        return { status: 200, body: '{"success":true}' };
+      });
+
+    const chunkOffsets: string[] = [];
+    vi.spyOn(tlsTrust, 'nativePinnedUploadChunk').mockImplementation(async ({ offset }) => {
+      chunkOffsets.push(offset);
+      return { status: 200, body: '{"success":true}' };
+    });
+
+    const nineMbBlob = new Blob([new Uint8Array(9 * 1024 * 1024)], { type: 'video/mp4' });
+    const progressMarks: number[] = [];
+    const res = await uploadFileToPc(
+      '192.168.0.10',
+      5050,
+      'ABC234',
+      nineMbBlob,
+      'received',
+      '',
+      (pct) => progressMarks.push(pct),
+      'clip.mp4'
+    );
+
+    expect(res.success).toBe(true);
+    expect(res.fileName).toBe('clip.mp4');
+    expect(reqJsonSpy).toHaveBeenCalledTimes(2); // init + complete
+    expect(chunkOffsets).toEqual(['0', String(4 * 1024 * 1024), String(8 * 1024 * 1024)]);
+    expect(progressMarks[progressMarks.length - 1]).toBe(100);
   });
 });

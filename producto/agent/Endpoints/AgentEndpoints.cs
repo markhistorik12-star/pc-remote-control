@@ -17,6 +17,8 @@ public static class AgentEndpoints
     public record NotepadPreviewRequest(string? Content);
     public record SteamLaunchRequest(string AccountName);
     public record OpenFolderRequest(string? Root, string? Path);
+    public record ChunkUploadInitRequest(string? Root, string? Path, string? FileName, long TotalSize);
+    public record ChunkUploadSessionRequest(string? UploadId);
 
     public static void MapAgentEndpoints(this WebApplication app)
     {
@@ -333,6 +335,43 @@ public static class AgentEndpoints
                 ? Results.Ok(result)
                 : Results.BadRequest(new ApiResponse(false, result.Message));
         }).DisableAntiforgery();
+
+        app.MapPost("/api/files/upload/init", (ChunkUploadInitRequest req, FileTransferService fileSvc) =>
+        {
+            var result = fileSvc.StartChunkedUpload(req.Root, req.Path, req.FileName, req.TotalSize);
+            return result.Success
+                ? Results.Ok(result)
+                : Results.BadRequest(new ApiResponse(false, result.Message));
+        });
+
+        app.MapPost("/api/files/upload/chunk", async (HttpContext ctx, FileTransferService fileSvc, CancellationToken ct) =>
+        {
+            var uploadId = ctx.Request.Query["uploadId"].FirstOrDefault();
+            if (!long.TryParse(ctx.Request.Query["offset"].FirstOrDefault(), out var offset) || offset < 0)
+            {
+                return Results.BadRequest(new ApiResponse(false, "Desplazamiento de fragmento inválido."));
+            }
+
+            var result = await fileSvc.AppendUploadChunkAsync(uploadId, offset, ctx.Request.Body, ct);
+            return result.Success
+                ? Results.Ok(result)
+                : Results.BadRequest(new ApiResponse(false, result.Message));
+        });
+
+        app.MapPost("/api/files/upload/complete", (ChunkUploadSessionRequest req, FileTransferService fileSvc) =>
+        {
+            var result = fileSvc.CompleteChunkedUpload(req.UploadId);
+            Program.TrimMemory();
+            return result.Success
+                ? Results.Ok(result)
+                : Results.BadRequest(new ApiResponse(false, result.Message));
+        });
+
+        app.MapPost("/api/files/upload/cancel", (ChunkUploadSessionRequest req, FileTransferService fileSvc) =>
+        {
+            var cancelled = fileSvc.CancelChunkedUpload(req.UploadId);
+            return Results.Ok(new ApiResponse(cancelled, cancelled ? "Transferencia cancelada" : "Sesión no activa"));
+        });
 
         app.MapGet("/api/files/download", (HttpContext ctx, FileTransferService fileSvc) =>
         {

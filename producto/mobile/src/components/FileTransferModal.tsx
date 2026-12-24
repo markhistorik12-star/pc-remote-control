@@ -2,8 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DeviceProfile } from '../hooks/useSettings';
 import {
   BRIDGE_MAX_BYTES,
-  downloadFileBlobFromPc,
-  getFileDownloadUrl,
+  MAX_FILE_TRANSFER_BYTES,
+  bridgeFileBetweenPcs,
+  downloadFileFromPcToDevice,
   listPcFiles,
   openPcFolder,
   uploadFileToPc,
@@ -78,8 +79,10 @@ export default function FileTransferModal({
   const [loadingList, setLoadingList] = useState(false);
   const [browseError, setBrowseError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const [downloadingName, setDownloadingName] = useState<string | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState(0);
 
-  // PC <-> PC Bridge state (Phone as Bridge, max 20 MB)
+  // PC <-> PC Bridge state (Phone as Bridge, max 1 GB)
   const [sourceProfileId, setSourceProfileId] = useState<string>('');
   const [targetProfileId, setTargetProfileId] = useState<string>('');
   const [bridgeSourceRoot, setBridgeSourceRoot] = useState<FileRootKey>('downloads');
@@ -207,6 +210,10 @@ export default function FileTransferModal({
 
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
+      if (f.size > MAX_FILE_TRANSFER_BYTES) {
+        onNotify?.(`"${f.name}" supera el límite máximo permitido de 1 GB.`, 'error');
+        continue;
+      }
       setUploadProgress(0);
       setUploadLabel(`Enviando ${i + 1}/${files.length}: ${f.name}`);
 
@@ -245,18 +252,24 @@ export default function FileTransferModal({
     onNotify?.(res.message, res.success ? 'success' : 'error');
   };
 
-  const handleDownloadFile = (entry: FileEntryItem) => {
-    const url = getFileDownloadUrl(ip, port, token, browseRoot, entry.relativePath);
-    if (!url) return;
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = entry.name;
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    onNotify?.(`Descargando ${entry.name}...`, 'success');
+  const handleDownloadFile = async (entry: FileEntryItem) => {
+    if (downloadingName) return;
+    setDownloadingName(entry.name);
+    setDownloadProgress(0);
+
+    const res = await downloadFileFromPcToDevice(
+      ip,
+      port,
+      token,
+      browseRoot,
+      entry.relativePath,
+      entry.name,
+      (pct) => setDownloadProgress(pct)
+    );
+
+    setDownloadingName(null);
+    setDownloadProgress(0);
+    onNotify?.(res.message, res.success ? 'success' : 'error');
   };
 
   const handleBridgeTransfer = async (entry: FileEntryItem) => {
@@ -266,53 +279,37 @@ export default function FileTransferModal({
       return;
     }
     if (entry.size > BRIDGE_MAX_BYTES) {
-      onNotify?.('El modo puente entre PCs admite archivos de hasta 20 MB.', 'error');
+      onNotify?.('El modo puente entre PCs admite archivos de hasta 1 GB.', 'error');
       return;
     }
 
     setBridging(true);
     setBridgeProgress(0);
-    setBridgeStatusLabel(`1/2 Recibiendo de ${sourceProfile.name}: ${entry.name}`);
+    setBridgeStatusLabel(`Transfiriendo ${entry.name}: ${sourceProfile.name} → ${targetProfile.name}`);
 
-    const dl = await downloadFileBlobFromPc(
-      sourceProfile.ip,
-      sourceProfile.port,
-      sourceProfile.token,
-      bridgeSourceRoot,
-      entry.relativePath,
-      (pct) => setBridgeProgress(Math.round(pct * 0.5))
-    );
-
-    if (!dl.success || !dl.blob) {
-      setBridging(false);
-      setBridgeProgress(0);
-      setBridgeStatusLabel('');
-      onNotify?.(dl.message, 'error');
-      return;
-    }
-
-    setBridgeProgress(50);
-    setBridgeStatusLabel(`2/2 Enviando a ${targetProfile.name}: ${entry.name}`);
-
-    const ul = await uploadFileToPc(
-      targetProfile.ip,
-      targetProfile.port,
-      targetProfile.token,
-      dl.blob,
-      bridgeTargetRoot,
-      '',
-      (pct) => setBridgeProgress(50 + Math.round(pct * 0.5)),
-      entry.name
-    );
+    const res = await bridgeFileBetweenPcs({
+      sourceIp: sourceProfile.ip,
+      sourcePort: sourceProfile.port,
+      sourceToken: sourceProfile.token,
+      sourceRoot: bridgeSourceRoot,
+      sourcePath: entry.relativePath,
+      targetIp: targetProfile.ip,
+      targetPort: targetProfile.port,
+      targetToken: targetProfile.token,
+      targetRoot: bridgeTargetRoot,
+      fileName: entry.name,
+      fileSize: entry.size,
+      onProgress: (pct) => setBridgeProgress(pct),
+    });
 
     setBridging(false);
     setBridgeProgress(0);
     setBridgeStatusLabel('');
 
-    if (ul.success) {
-      onNotify?.(`Enviado a ${targetProfile.name}: ${ul.fileName || entry.name}`, 'success');
+    if (res.success) {
+      onNotify?.(`Enviado a ${targetProfile.name}: ${res.fileName || entry.name}`, 'success');
     } else {
-      onNotify?.(ul.message || `Error al enviar a ${targetProfile.name}`, 'error');
+      onNotify?.(res.message || `Error al enviar a ${targetProfile.name}`, 'error');
     }
   };
 
@@ -366,8 +363,8 @@ export default function FileTransferModal({
             </h2>
             <p className="text-xs text-muted-foreground truncate">
               {tab === 'bridge'
-                ? 'Puente móvil entre PCs sincronizados (máx. 20 MB)'
-                : `${pcName ? `${pcName} · ` : ''}Transferencia directa en red Wi-Fi local`}
+                ? 'Puente móvil entre PCs sincronizados (máx. 1 GB)'
+                : `${pcName ? `${pcName} · ` : ''}Transferencia directa en red Wi-Fi local (hasta 1 GB)`}
             </p>
           </div>
           <button
@@ -468,7 +465,7 @@ export default function FileTransferModal({
                 {uploading ? 'Enviando archivos...' : 'Toca para elegir archivos del teléfono'}
               </p>
               <p className="text-xs text-muted-foreground">
-                Fotos, videos, PDFs, documentos o ZIPs (hasta 250 MB c/u)
+                Fotos, videos, PDFs, documentos o ZIPs (hasta 1 GB c/u)
               </p>
             </button>
 
@@ -585,6 +582,25 @@ export default function FileTransferModal({
                   </span>
                 </div>
               )}
+
+              {downloadingName && (
+                <div className="p-2.5 rounded-xl bg-background/80 border border-primary/40 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-foreground font-medium truncate pr-2">
+                      Descargando: {downloadingName}
+                    </span>
+                    <span className="font-mono text-primary font-semibold">
+                      {downloadProgress}%
+                    </span>
+                  </div>
+                  <div className="w-full h-1.5 rounded-full bg-muted overflow-hidden">
+                    <div
+                      className="h-full bg-primary transition-all duration-150"
+                      style={{ width: `${downloadProgress}%` }}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* File list */}
@@ -633,10 +649,11 @@ export default function FileTransferModal({
                       </div>
                       <button
                         type="button"
-                        onClick={() => handleDownloadFile(entry)}
-                        className="px-3 h-8 rounded-lg text-xs font-semibold bg-primary text-primary-foreground active:brightness-90 flex-shrink-0"
+                        disabled={Boolean(downloadingName)}
+                        onClick={() => void handleDownloadFile(entry)}
+                        className="px-3 h-8 rounded-lg text-xs font-semibold bg-primary text-primary-foreground active:brightness-90 disabled:opacity-40 flex-shrink-0"
                       >
-                        Bajar
+                        {downloadingName === entry.name ? `${downloadProgress}%` : 'Bajar'}
                       </button>
                     </div>
                   )
@@ -656,7 +673,7 @@ export default function FileTransferModal({
                 </p>
                 <p className="text-xs text-muted-foreground max-w-xs">
                   Agrega un segundo PC desde el botón <strong>+ Nuevo</strong> en la barra superior
-                  para pasar archivos de un PC a otro usando tu teléfono como puente (máx. 20 MB).
+                  para pasar archivos de un PC a otro usando tu teléfono como puente (máx. 1 GB).
                 </p>
               </div>
             ) : (
@@ -877,7 +894,7 @@ export default function FileTransferModal({
                             </p>
                             <p className="text-[11px] text-muted-foreground">
                               {formatBytes(entry.size)}
-                              {tooLarge ? ' · supera 20 MB' : ''}
+                              {tooLarge ? ' · supera 1 GB' : ''}
                             </p>
                           </div>
                           <button
@@ -890,7 +907,7 @@ export default function FileTransferModal({
                                 : 'bg-primary text-primary-foreground active:brightness-90 disabled:opacity-40'
                             }`}
                           >
-                            {tooLarge ? '> 20 MB' : 'Pasar →'}
+                            {tooLarge ? '> 1 GB' : 'Pasar →'}
                           </button>
                         </div>
                       );

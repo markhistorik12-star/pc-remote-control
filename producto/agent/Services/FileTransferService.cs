@@ -1,5 +1,7 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 
 namespace PCRemote.Agent.Services;
 
@@ -27,9 +29,40 @@ public record UploadedFileResult(
     long Size = 0
 );
 
+public record ChunkUploadInitResult(
+    bool Success,
+    string Message,
+    string? UploadId = null
+);
+
+public record ChunkAppendResult(
+    bool Success,
+    string Message,
+    long BytesWritten = 0
+);
+
 public sealed class FileTransferService
 {
-    public const long MaxUploadBytes = 250L * 1024 * 1024; // 250 MB
+    public const long MaxUploadBytes = 1024L * 1024 * 1024; // 1 GB (1024 MB)
+    private const int MaxConcurrentUploadSessions = 8;
+    private static readonly TimeSpan UploadSessionIdleTimeout = TimeSpan.FromMinutes(15);
+
+    private sealed class ActiveChunkUploadSession
+    {
+        public required string UploadId { get; init; }
+        public required string NormalizedRoot { get; init; }
+        public required string TargetDir { get; init; }
+        public required string SafeFileName { get; init; }
+        public required string PartFilePath { get; init; }
+        public required long TotalSize { get; init; }
+        public long BytesWritten { get; set; }
+        public bool Aborted { get; set; }
+        public DateTime LastActivityUtc { get; set; } = DateTime.UtcNow;
+        public SemaphoreSlim Lock { get; } = new(1, 1);
+    }
+
+    private readonly ConcurrentDictionary<string, ActiveChunkUploadSession> _uploadSessions =
+        new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly Guid FOLDERID_Downloads = new("374DE290-123F-4565-9164-39C4925E467B");
 
@@ -200,6 +233,11 @@ public sealed class FileTransferService
             {
                 if ((file.Attributes & (FileAttributes.Hidden | FileAttributes.System | FileAttributes.ReparsePoint)) != 0) continue;
                 if (HiddenNoiseNames.Contains(file.Name)) continue;
+                if (file.Name.StartsWith(".pcremote_", StringComparison.OrdinalIgnoreCase) &&
+                    file.Name.EndsWith(".part", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
                 var rel = Path.GetRelativePath(rootFull, file.FullName).Replace('\\', '/');
                 entries.Add(new FileEntryDto(
                     file.Name,
@@ -233,7 +271,7 @@ public sealed class FileTransferService
     {
         if (contentLength > MaxUploadBytes)
         {
-            return new UploadedFileResult(false, "El archivo supera el límite máximo permitido (250 MB).");
+            return new UploadedFileResult(false, "El archivo supera el límite máximo permitido (1 GB).");
         }
 
         var targetDir = ResolveSafePath(string.IsNullOrWhiteSpace(rootKey) ? "received" : rootKey, relativeSubPath, out var normalizedRoot);
@@ -260,7 +298,7 @@ public sealed class FileTransferService
                 {
                     fs.Close();
                     TryDeleteQuietly(finalPath);
-                    return new UploadedFileResult(false, "El archivo supera el límite máximo permitido (250 MB).");
+                    return new UploadedFileResult(false, "El archivo supera el límite máximo permitido (1 GB).");
                 }
                 await fs.WriteAsync(buffer.AsMemory(0, read), ct);
             }
@@ -276,6 +314,236 @@ public sealed class FileTransferService
         var savedName = Path.GetFileName(finalPath);
 
         return new UploadedFileResult(true, $"Guardado en el PC: {savedName}", savedName, rel, totalWritten);
+    }
+
+    public ChunkUploadInitResult StartChunkedUpload(
+        string? rootKey,
+        string? relativeSubPath,
+        string? originalFileName,
+        long totalSize)
+    {
+        PurgeExpiredSessions();
+
+        if (totalSize <= 0)
+        {
+            return new ChunkUploadInitResult(false, "Selecciona un archivo válido para enviar.");
+        }
+        if (totalSize > MaxUploadBytes)
+        {
+            return new ChunkUploadInitResult(false, "El archivo supera el límite máximo permitido (1 GB).");
+        }
+
+        var targetDir = ResolveSafePath(
+            string.IsNullOrWhiteSpace(rootKey) ? "received" : rootKey,
+            relativeSubPath,
+            out var normalizedRoot);
+        if (targetDir is null)
+        {
+            return new ChunkUploadInitResult(false, "Carpeta de destino no permitida.");
+        }
+
+        if (_uploadSessions.Count >= MaxConcurrentUploadSessions)
+        {
+            return new ChunkUploadInitResult(false, "Demasiadas transferencias simultáneas en curso.");
+        }
+
+        try
+        {
+            Directory.CreateDirectory(targetDir);
+            var uploadId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+            var safeName = SanitizeFileName(originalFileName);
+            var partPath = Path.Combine(targetDir, $".pcremote_{uploadId}.part");
+
+            using (new FileStream(partPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                // Reserve temporary .part file exclusively
+            }
+
+            var session = new ActiveChunkUploadSession
+            {
+                UploadId = uploadId,
+                NormalizedRoot = normalizedRoot,
+                TargetDir = targetDir,
+                SafeFileName = safeName,
+                PartFilePath = partPath,
+                TotalSize = totalSize,
+                BytesWritten = 0,
+                LastActivityUtc = DateTime.UtcNow
+            };
+
+            if (!_uploadSessions.TryAdd(uploadId, session))
+            {
+                TryDeleteQuietly(partPath);
+                session.Lock.Dispose();
+                return new ChunkUploadInitResult(false, "No se pudo iniciar la sesión de transferencia.");
+            }
+
+            return new ChunkUploadInitResult(true, "Sesión iniciada", uploadId);
+        }
+        catch (Exception ex)
+        {
+            return new ChunkUploadInitResult(false, $"No se pudo preparar el archivo en el PC: {ex.Message}");
+        }
+    }
+
+    public async Task<ChunkAppendResult> AppendUploadChunkAsync(
+        string? uploadId,
+        long offset,
+        Stream chunkStream,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(uploadId) || !_uploadSessions.TryGetValue(uploadId, out var session))
+        {
+            return new ChunkAppendResult(false, "Sesión de transferencia no encontrada o expirada.");
+        }
+
+        await session.Lock.WaitAsync(ct);
+        var shouldCleanup = false;
+        try
+        {
+            if (session.Aborted)
+            {
+                return new ChunkAppendResult(false, "La sesión de transferencia fue cancelada.");
+            }
+
+            if (offset != session.BytesWritten)
+            {
+                return new ChunkAppendResult(
+                    false,
+                    $"Fragmento fuera de secuencia (esperado {session.BytesWritten}, recibido {offset}).",
+                    session.BytesWritten);
+            }
+
+            await using var fs = new FileStream(
+                session.PartFilePath,
+                FileMode.Open,
+                FileAccess.Write,
+                FileShare.None,
+                81920,
+                useAsync: true);
+            fs.Seek(offset, SeekOrigin.Begin);
+
+            var buffer = new byte[81920];
+            int read;
+            while ((read = await chunkStream.ReadAsync(buffer, ct)) > 0)
+            {
+                var nextTotal = session.BytesWritten + read;
+                if (nextTotal > session.TotalSize || nextTotal > MaxUploadBytes)
+                {
+                    session.Aborted = true;
+                    shouldCleanup = true;
+                    return new ChunkAppendResult(false, "El archivo supera el tamaño declarado o el límite de 1 GB.");
+                }
+
+                await fs.WriteAsync(buffer.AsMemory(0, read), ct);
+                session.BytesWritten = nextTotal;
+            }
+
+            session.LastActivityUtc = DateTime.UtcNow;
+            return new ChunkAppendResult(true, "OK", session.BytesWritten);
+        }
+        catch (Exception ex)
+        {
+            session.Aborted = true;
+            shouldCleanup = true;
+            return new ChunkAppendResult(false, $"Error al escribir fragmento: {ex.Message}", session.BytesWritten);
+        }
+        finally
+        {
+            session.Lock.Release();
+            if (shouldCleanup)
+            {
+                CancelChunkedUpload(uploadId);
+            }
+        }
+    }
+
+    public UploadedFileResult CompleteChunkedUpload(string? uploadId)
+    {
+        if (string.IsNullOrWhiteSpace(uploadId) || !_uploadSessions.TryRemove(uploadId, out var session))
+        {
+            return new UploadedFileResult(false, "Sesión de transferencia no encontrada o ya finalizada.");
+        }
+
+        session.Lock.Wait();
+        try
+        {
+            if (session.Aborted || session.BytesWritten != session.TotalSize || !File.Exists(session.PartFilePath))
+            {
+                TryDeleteQuietly(session.PartFilePath);
+                return new UploadedFileResult(false, "La transferencia del archivo quedó incompleta.");
+            }
+
+            string? finalPath = null;
+            for (var attempt = 0; attempt < 20; attempt++)
+            {
+                var candidate = GetUniqueFilePath(session.TargetDir, session.SafeFileName);
+                try
+                {
+                    File.Move(session.PartFilePath, candidate, overwrite: false);
+                    finalPath = candidate;
+                    break;
+                }
+                catch (IOException) when (File.Exists(candidate))
+                {
+                    // Concurrent file created with same name; retry next unique suffix
+                }
+            }
+
+            if (finalPath is null)
+            {
+                TryDeleteQuietly(session.PartFilePath);
+                return new UploadedFileResult(false, "No se pudo asignar un nombre único al archivo recibido.");
+            }
+
+            var rootFull = Path.GetFullPath(_roots[session.NormalizedRoot]);
+            var rel = Path.GetRelativePath(rootFull, finalPath).Replace('\\', '/');
+            var savedName = Path.GetFileName(finalPath);
+            return new UploadedFileResult(true, $"Guardado en el PC: {savedName}", savedName, rel, session.BytesWritten);
+        }
+        catch (Exception ex)
+        {
+            TryDeleteQuietly(session.PartFilePath);
+            return new UploadedFileResult(false, $"Error al finalizar el archivo: {ex.Message}");
+        }
+        finally
+        {
+            session.Lock.Release();
+            session.Lock.Dispose();
+        }
+    }
+
+    public bool CancelChunkedUpload(string? uploadId)
+    {
+        if (string.IsNullOrWhiteSpace(uploadId) || !_uploadSessions.TryRemove(uploadId, out var session))
+        {
+            return false;
+        }
+
+        session.Lock.Wait();
+        try
+        {
+            session.Aborted = true;
+            TryDeleteQuietly(session.PartFilePath);
+            return true;
+        }
+        finally
+        {
+            session.Lock.Release();
+            session.Lock.Dispose();
+        }
+    }
+
+    private void PurgeExpiredSessions()
+    {
+        var cutoff = DateTime.UtcNow - UploadSessionIdleTimeout;
+        foreach (var kv in _uploadSessions)
+        {
+            if (kv.Value.LastActivityUtc < cutoff)
+            {
+                CancelChunkedUpload(kv.Key);
+            }
+        }
     }
 
     public (bool Found, string? FullPath, string? FileName, string ContentType) TryGetDownloadFile(string? rootKey, string? relativePath)

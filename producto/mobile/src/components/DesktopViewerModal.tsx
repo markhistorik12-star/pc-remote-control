@@ -307,12 +307,91 @@ export default function DesktopViewerModal({
       }
     };
 
+    const attachBinaryWebSocket = (targetUrl: string): WebSocket => {
+      const socket = new WebSocket(targetUrl);
+      socket.binaryType = 'blob';
+      wsRef.current = socket;
+
+      socket.onopen = () => {
+        if (!disposed) setStatus('live');
+      };
+
+      socket.onmessage = (ev) => {
+        if (disposed || !(ev.data instanceof Blob)) return;
+        if (frameBusyRef.current) return;
+
+        frameBusyRef.current = true;
+
+        if (typeof createImageBitmap === 'function') {
+          void createImageBitmap(ev.data)
+            .then((bitmap) => {
+              try {
+                drawSourceOnCanvas(bitmap, bitmap.width, bitmap.height);
+              } finally {
+                bitmap.close();
+                frameBusyRef.current = false;
+              }
+            })
+            .catch(() => {
+              frameBusyRef.current = false;
+            });
+          return;
+        }
+
+        const url = URL.createObjectURL(ev.data);
+        const img = new Image();
+        img.onload = () => {
+          try {
+            drawSourceOnCanvas(img, img.naturalWidth || 1280, img.naturalHeight || 720);
+          } finally {
+            URL.revokeObjectURL(url);
+            frameBusyRef.current = false;
+          }
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          frameBusyRef.current = false;
+        };
+        img.src = url;
+      };
+
+      socket.onerror = () => {
+        if (!disposed) setStatus('error');
+      };
+
+      socket.onclose = () => {
+        if (!disposed) {
+          setStatus((prev) => (prev === 'live' ? 'error' : prev));
+        }
+      };
+
+      return socket;
+    };
+
     if (Capacitor.isNativePlatform()) {
       const parsedWs = new URL(wsUrl);
       const pathAndQuery = `${parsedWs.pathname}${parsedWs.search}`;
+      let activeProxySocket: WebSocket | null = null;
       const handles: PluginListenerHandle[] = [];
 
-      const startNativeWs = async () => {
+      const startNativeStream = async () => {
+        try {
+          // Fast path: zero-copy loopback binary WebSocket proxy (eliminates Base64/JSON bridge overhead)
+          const proxy = await nativeDesktopWs.startProxy(ip, port, pathAndQuery);
+          if (disposed) {
+            void nativeDesktopWs.stopProxy();
+            return;
+          }
+          if (proxy?.wsUrl) {
+            activeProxySocket = attachBinaryWebSocket(proxy.wsUrl);
+            return;
+          }
+        } catch {
+          // Fall back to Capacitor event bridge below if proxy fails
+        }
+
+        if (disposed) return;
+
         const statusHandle = await nativeDesktopWs.onStatus((ev) => {
           if (disposed) return;
           if (ev.status === 'live') {
@@ -352,75 +431,30 @@ export default function DesktopViewerModal({
         }
       };
 
-      void startNativeWs();
+      void startNativeStream();
 
       return () => {
         disposed = true;
         nativeWsLiveRef.current = false;
         clearInterval(fpsInterval);
         frameBusyRef.current = false;
+        if (activeProxySocket) {
+          wsRef.current = null;
+          try {
+            activeProxySocket.close();
+          } catch {
+            // Ignore close errors
+          }
+        }
         for (const h of handles) {
           void h.remove();
         }
+        void nativeDesktopWs.stopProxy();
         void nativeDesktopWs.close();
       };
     }
 
-    const ws = new WebSocket(wsUrl);
-    ws.binaryType = 'blob';
-    wsRef.current = ws;
-
-    ws.onopen = () => {
-      setStatus('live');
-    };
-
-    ws.onmessage = (ev) => {
-      if (!(ev.data instanceof Blob)) return;
-      if (frameBusyRef.current) return;
-
-      frameBusyRef.current = true;
-
-      if (typeof createImageBitmap === 'function') {
-        void createImageBitmap(ev.data)
-          .then((bitmap) => {
-            try {
-              drawSourceOnCanvas(bitmap, bitmap.width, bitmap.height);
-            } finally {
-              bitmap.close();
-              frameBusyRef.current = false;
-            }
-          })
-          .catch(() => {
-            frameBusyRef.current = false;
-          });
-        return;
-      }
-
-      // Fallback for WebViews / test environments without createImageBitmap
-      const url = URL.createObjectURL(ev.data);
-      const img = new Image();
-      img.onload = () => {
-        try {
-          drawSourceOnCanvas(img, img.naturalWidth || 1280, img.naturalHeight || 720);
-        } finally {
-          URL.revokeObjectURL(url);
-          frameBusyRef.current = false;
-        }
-      };
-      img.onerror = () => {
-        URL.revokeObjectURL(url);
-        frameBusyRef.current = false;
-      };
-      img.src = url;
-    };
-
-    ws.onerror = () => {
-      setStatus('error');
-    };
-
-    ws.onclose = () => {
-      setStatus((prev) => (prev === 'live' ? 'error' : prev));
-    };
+    const ws = attachBinaryWebSocket(wsUrl);
 
     return () => {
       disposed = true;

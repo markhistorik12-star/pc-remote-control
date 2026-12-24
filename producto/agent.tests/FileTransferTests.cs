@@ -77,11 +77,68 @@ public sealed class FileTransferTests : IDisposable
         Assert.True(r3.Success);
         Assert.NotEqual("CON.txt", r3.FileName, StringComparer.OrdinalIgnoreCase);
 
-        // Oversized contentLength rejected immediately
+        // Confirm MaxUploadBytes is 1 GB (1024 MB) and oversized contentLength is rejected immediately
+        Assert.Equal(1024L * 1024 * 1024, FileTransferService.MaxUploadBytes);
         await using var s4 = new MemoryStream(payload);
         var oversized = await _service.SaveUploadedFileAsync(
             "received", "", "huge.bin", s4, FileTransferService.MaxUploadBytes + 1, CancellationToken.None);
         Assert.False(oversized.Success);
+    }
+
+    [Fact]
+    public async Task ChunkedUploadSession_StreamsMultipleChunksAtomically_DeduplicatesAndRejectsOver1Gb()
+    {
+        // Reject > 1 GB at init before creating any .part file
+        var tooBigInit = _service.StartChunkedUpload("received", "", "pelicula_4k.mp4", FileTransferService.MaxUploadBytes + 1);
+        Assert.False(tooBigInit.Success);
+        Assert.Null(tooBigInit.UploadId);
+
+        var chunk1 = Encoding.UTF8.GetBytes("Primera parte del archivo grande - ");
+        var chunk2 = Encoding.UTF8.GetBytes("Segunda parte del archivo grande - ");
+        var chunk3 = Encoding.UTF8.GetBytes("Final del archivo 1GB test.");
+        var totalLen = chunk1.Length + chunk2.Length + chunk3.Length;
+
+        var init = _service.StartChunkedUpload("received", "", "video_grande.mp4", totalLen);
+        Assert.True(init.Success);
+        Assert.False(string.IsNullOrWhiteSpace(init.UploadId));
+
+        await using (var ms1 = new MemoryStream(chunk1))
+        {
+            var r1 = await _service.AppendUploadChunkAsync(init.UploadId, 0, ms1, CancellationToken.None);
+            Assert.True(r1.Success);
+        }
+
+        // Out-of-order offset must be rejected without corrupting stream
+        await using (var badMs = new MemoryStream(chunk2))
+        {
+            var badOffset = await _service.AppendUploadChunkAsync(init.UploadId, 999, badMs, CancellationToken.None);
+            Assert.False(badOffset.Success);
+        }
+
+        await using (var ms2 = new MemoryStream(chunk2))
+        {
+            var r2 = await _service.AppendUploadChunkAsync(init.UploadId, chunk1.Length, ms2, CancellationToken.None);
+            Assert.True(r2.Success);
+        }
+
+        await using (var ms3 = new MemoryStream(chunk3))
+        {
+            var r3 = await _service.AppendUploadChunkAsync(init.UploadId, chunk1.Length + chunk2.Length, ms3, CancellationToken.None);
+            Assert.True(r3.Success);
+        }
+
+        var done = _service.CompleteChunkedUpload(init.UploadId);
+        Assert.True(done.Success);
+        Assert.Equal("video_grande.mp4", done.FileName);
+        Assert.Equal(totalLen, done.Size);
+
+        var savedFullPath = Path.Combine(_receivedDir, "video_grande.mp4");
+        Assert.True(File.Exists(savedFullPath));
+        Assert.Equal(
+            "Primera parte del archivo grande - Segunda parte del archivo grande - Final del archivo 1GB test.",
+            File.ReadAllText(savedFullPath));
+        // No leftover .part files
+        Assert.Empty(Directory.GetFiles(_receivedDir, "*.part"));
     }
 
     [Fact]

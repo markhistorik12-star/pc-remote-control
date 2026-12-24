@@ -2,8 +2,6 @@ import { Capacitor } from '@capacitor/core';
 import * as tlsTrust from './tlsTrust';
 import {
   nativePinnedDownloadFile,
-  nativePinnedRequestJson,
-  nativePinnedUploadFile,
   normalizeSha256Fingerprint,
   pinHostCertificate,
   probeLanPcTls,
@@ -154,7 +152,7 @@ async function requestApi<T = ApiResponse>(
 
   if (Capacitor.isNativePlatform()) {
     try {
-      const nativeRes = await nativePinnedRequestJson({
+      const nativeRes = await tlsTrust.nativePinnedRequestJson({
         ip: cleanIp,
         port: cleanPort,
         endpoint,
@@ -557,7 +555,9 @@ export const openPcFolder = (
   path = ''
 ) => requestApi(ip, port, token, '/api/files/open-folder', 'POST', { root, path });
 
-export const BRIDGE_MAX_BYTES = 20 * 1024 * 1024; // 20 MB max for Phone-as-Bridge PC <-> PC transfer
+export const MAX_FILE_TRANSFER_BYTES = 1024 * 1024 * 1024; // 1 GB (1024 MB)
+export const BRIDGE_MAX_BYTES = MAX_FILE_TRANSFER_BYTES; // 1 GB max for PC <-> PC transfer
+const UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB streaming chunks (low RAM, smooth progress)
 
 function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -594,21 +594,105 @@ export async function uploadFileToPc(
 ): Promise<ApiResponse & { fileName?: string; relativePath?: string; size?: number }> {
   const cleanIp = ip.trim();
   const cleanPort = Number(port);
+  const cleanToken = token.trim();
   if (!isValidTargetEndpoint(cleanIp, cleanPort)) {
     return { success: false, message: 'Dirección IP o puerto no válidos.' };
+  }
+  if (file.size <= 0) {
+    return { success: false, message: 'El archivo seleccionado está vacío.' };
+  }
+  if (file.size > MAX_FILE_TRANSFER_BYTES) {
+    return { success: false, message: 'El archivo supera el límite máximo permitido de 1 GB.' };
   }
 
   const finalName = overrideFileName || (file instanceof File ? file.name : 'archivo.bin');
 
   if (Capacitor.isNativePlatform()) {
+    // Files > 4 MB up to 1 GB stream in 4 MB chunks so WebView & Java heap never exceed ~8 MB RAM
+    if (file.size > UPLOAD_CHUNK_BYTES) {
+      let uploadId: string | undefined;
+      try {
+        onProgress?.(1);
+        const initRes = await requestApi<{ uploadId?: string }>(
+          cleanIp,
+          cleanPort,
+          cleanToken,
+          '/api/files/upload/init',
+          'POST',
+          {
+            root,
+            path,
+            fileName: finalName,
+            totalSize: file.size,
+          }
+        );
+        if (!initRes.success || !initRes.uploadId) {
+          return {
+            success: false,
+            message: initRes.message || 'No se pudo iniciar la transferencia al PC.',
+          };
+        }
+        uploadId = initRes.uploadId;
+
+        for (let offset = 0; offset < file.size; offset += UPLOAD_CHUNK_BYTES) {
+          const slice = file.slice(offset, Math.min(file.size, offset + UPLOAD_CHUNK_BYTES));
+          const base64Chunk = await blobToBase64(slice);
+          const chunkRes = await tlsTrust.nativePinnedUploadChunk({
+            ip: cleanIp,
+            port: cleanPort,
+            token: cleanToken,
+            uploadId,
+            offset: String(offset),
+            base64Chunk,
+            timeoutMs: 120000,
+          });
+          if (chunkRes.status < 200 || chunkRes.status >= 300) {
+            let errMsg = `Error HTTP ${chunkRes.status} al enviar fragmento.`;
+            try {
+              const parsed = chunkRes.body ? JSON.parse(chunkRes.body) : null;
+              if (parsed?.message) errMsg = parsed.message;
+            } catch {
+              // Keep HTTP status message
+            }
+            void requestApi(cleanIp, cleanPort, cleanToken, '/api/files/upload/cancel', 'POST', {
+              uploadId,
+            });
+            return { success: false, message: errMsg };
+          }
+          const sentBytes = Math.min(file.size, offset + slice.size);
+          onProgress?.(Math.min(99, Math.max(1, Math.round((sentBytes / file.size) * 100))));
+        }
+
+        const doneRes = await requestApi<{
+          fileName?: string;
+          relativePath?: string;
+          size?: number;
+        }>(cleanIp, cleanPort, cleanToken, '/api/files/upload/complete', 'POST', { uploadId }, 30000);
+        if (doneRes.success) {
+          onProgress?.(100);
+        }
+        return doneRes;
+      } catch {
+        if (uploadId) {
+          void requestApi(cleanIp, cleanPort, cleanToken, '/api/files/upload/cancel', 'POST', {
+            uploadId,
+          });
+        }
+        return {
+          success: false,
+          message: 'Se interrumpió la conexión Wi-Fi durante el envío del archivo.',
+        };
+      }
+    }
+
     try {
       onProgress?.(15);
       const base64Data = await blobToBase64(file);
       onProgress?.(45);
-      const nativeRes = await nativePinnedUploadFile({
+      const nativeRes = await tlsTrust.nativePinnedUploadFile({
         ip: cleanIp,
         port: cleanPort,
-        token: token.trim(),
+        token: cleanToken,
         root,
         path,
         fileName: finalName,
@@ -643,8 +727,8 @@ export async function uploadFileToPc(
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `https://${cleanIp}:${cleanPort}/api/files/upload`);
-    xhr.setRequestHeader('Authorization', `Bearer ${token.trim()}`);
-    xhr.timeout = 180000;
+    xhr.setRequestHeader('Authorization', `Bearer ${cleanToken}`);
+    xhr.timeout = 600000; // 10 min for up to 1 GB transfers
 
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable && ev.total > 0 && onProgress) {
@@ -685,6 +769,165 @@ export async function uploadFileToPc(
     formData.append('file', file, finalName);
     xhr.send(formData);
   });
+}
+
+export async function downloadFileFromPcToDevice(
+  ip: string,
+  port: number,
+  token: string,
+  root: FileRootKey,
+  relativePath: string,
+  fileName: string,
+  onProgress?: (percent: number) => void
+): Promise<ApiResponse & { savedLocation?: string }> {
+  const cleanIp = ip.trim();
+  const cleanPort = Number(port);
+  const cleanToken = token.trim();
+  if (!isValidTargetEndpoint(cleanIp, cleanPort) || !cleanToken || !relativePath.trim()) {
+    return { success: false, message: 'Parámetros de descarga no válidos.' };
+  }
+
+  if (Capacitor.isNativePlatform()) {
+    let handle: { remove: () => Promise<void> } | null = null;
+    try {
+      if (onProgress) {
+        handle = await tlsTrust.onNativeTransferProgress('download', onProgress);
+      }
+      const res = await tlsTrust.nativePinnedDownloadFileToDevice({
+        ip: cleanIp,
+        port: cleanPort,
+        token: cleanToken,
+        root,
+        path: relativePath,
+        fileName,
+      });
+      if (res.status >= 200 && res.status < 300) {
+        return {
+          success: true,
+          savedLocation: res.savedLocation,
+          message: res.savedLocation
+            ? `Guardado en ${res.savedLocation}`
+            : `Descargado: ${fileName}`,
+        };
+      }
+      return {
+        success: false,
+        message: `Error HTTP ${res.status} al descargar el archivo del PC.`,
+      };
+    } catch {
+      return {
+        success: false,
+        message: 'No se pudo descargar el archivo. Verifica la conexión Wi-Fi con el PC.',
+      };
+    } finally {
+      if (handle) {
+        await handle.remove().catch(() => {});
+      }
+    }
+  }
+
+  const url = getFileDownloadUrl(cleanIp, cleanPort, cleanToken, root, relativePath);
+  if (!url) {
+    return { success: false, message: 'URL de descarga inválida.' };
+  }
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  return { success: true, message: `Descargando ${fileName}...` };
+}
+
+export async function bridgeFileBetweenPcs(options: {
+  sourceIp: string;
+  sourcePort: number;
+  sourceToken: string;
+  sourceRoot: FileRootKey;
+  sourcePath: string;
+  targetIp: string;
+  targetPort: number;
+  targetToken: string;
+  targetRoot: FileRootKey;
+  targetPath?: string;
+  fileName: string;
+  fileSize: number;
+  onProgress?: (percent: number) => void;
+}): Promise<ApiResponse & { fileName?: string }> {
+  if (options.fileSize > BRIDGE_MAX_BYTES) {
+    return {
+      success: false,
+      message: 'El modo puente entre PCs admite archivos de hasta 1 GB.',
+    };
+  }
+
+  if (Capacitor.isNativePlatform()) {
+    let handle: { remove: () => Promise<void> } | null = null;
+    try {
+      if (options.onProgress) {
+        handle = await tlsTrust.onNativeTransferProgress('bridge', options.onProgress);
+      }
+      const res = await tlsTrust.nativePinnedBridgeFile({
+        sourceIp: options.sourceIp.trim(),
+        sourcePort: Number(options.sourcePort),
+        sourceToken: options.sourceToken.trim(),
+        sourceRoot: options.sourceRoot,
+        sourcePath: options.sourcePath,
+        targetIp: options.targetIp.trim(),
+        targetPort: Number(options.targetPort),
+        targetToken: options.targetToken.trim(),
+        targetRoot: options.targetRoot,
+        targetPath: options.targetPath || '',
+        fileName: options.fileName,
+      });
+      const data = res.body ? JSON.parse(res.body) : {};
+      if (res.status >= 200 && res.status < 300) {
+        return {
+          success: true,
+          fileName: data?.fileName || options.fileName,
+          message: data?.message || 'Archivo transferido al PC destino',
+        };
+      }
+      return {
+        success: false,
+        message: data?.message || `Error HTTP ${res.status} al transferir entre PCs.`,
+      };
+    } catch {
+      return {
+        success: false,
+        message: 'Se interrumpió la transferencia directa entre ambos PCs.',
+      };
+    } finally {
+      if (handle) {
+        await handle.remove().catch(() => {});
+      }
+    }
+  }
+
+  // Browser fallback (non-native)
+  const dl = await downloadFileBlobFromPc(
+    options.sourceIp,
+    options.sourcePort,
+    options.sourceToken,
+    options.sourceRoot,
+    options.sourcePath,
+    (pct) => options.onProgress?.(Math.round(pct * 0.5))
+  );
+  if (!dl.success || !dl.blob) {
+    return { success: false, message: dl.message };
+  }
+  return uploadFileToPc(
+    options.targetIp,
+    options.targetPort,
+    options.targetToken,
+    dl.blob,
+    options.targetRoot,
+    options.targetPath || '',
+    (pct) => options.onProgress?.(50 + Math.round(pct * 0.5)),
+    options.fileName
+  );
 }
 
 export async function downloadFileBlobFromPc(
@@ -728,7 +971,7 @@ export async function downloadFileBlobFromPc(
         return { success: false, message: 'El archivo recibido está vacío.' };
       }
       if (blob.size > BRIDGE_MAX_BYTES) {
-        return { success: false, message: 'El archivo supera el límite de 20 MB del modo puente.' };
+        return { success: false, message: 'El archivo supera el límite de 1 GB del modo puente.' };
       }
       onProgress?.(100);
       return { success: true, blob, message: 'Archivo descargado en memoria.' };
@@ -750,14 +993,14 @@ export async function downloadFileBlobFromPc(
     xhr.open('GET', `https://${cleanIp}:${cleanPort}/api/files/download?${params.toString()}`);
     xhr.setRequestHeader('Authorization', `Bearer ${cleanToken}`);
     xhr.responseType = 'blob';
-    xhr.timeout = 120000;
+    xhr.timeout = 600000;
 
     xhr.onprogress = (ev) => {
       if ((ev.lengthComputable && ev.total > BRIDGE_MAX_BYTES) || ev.loaded > BRIDGE_MAX_BYTES) {
         xhr.abort();
         finish({
           success: false,
-          message: 'El archivo supera el límite de 20 MB del modo puente.',
+          message: 'El archivo supera el límite de 1 GB del modo puente.',
         });
         return;
       }
@@ -776,7 +1019,7 @@ export async function downloadFileBlobFromPc(
         if (blob.size > BRIDGE_MAX_BYTES) {
           finish({
             success: false,
-            message: 'El archivo supera el límite de 20 MB del modo puente.',
+            message: 'El archivo supera el límite de 1 GB del modo puente.',
           });
           return;
         }

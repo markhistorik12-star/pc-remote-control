@@ -100,7 +100,7 @@ public static class Program
 
         builder.WebHost.ConfigureKestrel(k =>
         {
-            k.Limits.MaxRequestBodySize = FileTransferService.MaxUploadBytes + (4 * 1024 * 1024);
+            k.Limits.MaxRequestBodySize = FileTransferService.MaxUploadBytes + (16L * 1024 * 1024);
             k.ListenAnyIP(configService.GetPort(), listenOptions =>
             {
                 listenOptions.UseHttps(tlsService.Certificate, httpsOptions =>
@@ -111,7 +111,7 @@ public static class Program
         });
         builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(o =>
         {
-            o.MultipartBodyLengthLimit = FileTransferService.MaxUploadBytes + (4 * 1024 * 1024);
+            o.MultipartBodyLengthLimit = FileTransferService.MaxUploadBytes + (16L * 1024 * 1024);
         });
 
         builder.Services.AddSingleton(configService);

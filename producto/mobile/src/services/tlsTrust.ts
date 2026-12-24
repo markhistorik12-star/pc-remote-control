@@ -39,6 +39,15 @@ interface TlsTrustPluginApi {
     base64Data: string;
     timeoutMs?: number;
   }): Promise<{ status: number; body: string }>;
+  uploadChunk(options: {
+    ip: string;
+    port: number;
+    token: string;
+    uploadId: string;
+    offset: string;
+    base64Chunk: string;
+    timeoutMs?: number;
+  }): Promise<{ status: number; body: string }>;
   downloadFile(options: {
     ip: string;
     port: number;
@@ -47,6 +56,33 @@ interface TlsTrustPluginApi {
     path: string;
     timeoutMs?: number;
   }): Promise<{ status: number; contentType?: string; base64Data?: string; errorBody?: string }>;
+  downloadFileToDevice(options: {
+    ip: string;
+    port: number;
+    token: string;
+    root: string;
+    path: string;
+    fileName: string;
+  }): Promise<{ status: number; savedLocation?: string; size?: number; errorBody?: string }>;
+  bridgeFile(options: {
+    sourceIp: string;
+    sourcePort: number;
+    sourceToken: string;
+    sourceRoot: string;
+    sourcePath: string;
+    targetIp: string;
+    targetPort: number;
+    targetToken: string;
+    targetRoot: string;
+    targetPath?: string;
+    fileName: string;
+  }): Promise<{ status: number; body: string }>;
+  startDesktopProxy(options: {
+    ip: string;
+    port: number;
+    pathAndQuery: string;
+  }): Promise<{ wsUrl: string }>;
+  stopDesktopProxy(): Promise<{ closed: boolean }>;
   connectDesktopWs(options: {
     ip: string;
     port: number;
@@ -61,6 +97,10 @@ interface TlsTrustPluginApi {
   addListener(
     eventName: 'desktopStatus',
     listenerFunc: (event: { status: 'live' | 'closed' | 'error' }) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'transferProgress',
+    listenerFunc: (event: { kind: 'download' | 'bridge'; percent: number }) => void
   ): Promise<PluginListenerHandle>;
 }
 
@@ -169,6 +209,18 @@ export async function nativePinnedUploadFile(options: {
   return TlsTrustNative.uploadFile(options);
 }
 
+export async function nativePinnedUploadChunk(options: {
+  ip: string;
+  port: number;
+  token: string;
+  uploadId: string;
+  offset: string;
+  base64Chunk: string;
+  timeoutMs?: number;
+}): Promise<{ status: number; body: string }> {
+  return TlsTrustNative.uploadChunk(options);
+}
+
 export async function nativePinnedDownloadFile(options: {
   ip: string;
   port: number;
@@ -180,7 +232,48 @@ export async function nativePinnedDownloadFile(options: {
   return TlsTrustNative.downloadFile(options);
 }
 
+export async function nativePinnedDownloadFileToDevice(options: {
+  ip: string;
+  port: number;
+  token: string;
+  root: string;
+  path: string;
+  fileName: string;
+}): Promise<{ status: number; savedLocation?: string; size?: number; errorBody?: string }> {
+  return TlsTrustNative.downloadFileToDevice(options);
+}
+
+export async function nativePinnedBridgeFile(options: {
+  sourceIp: string;
+  sourcePort: number;
+  sourceToken: string;
+  sourceRoot: string;
+  sourcePath: string;
+  targetIp: string;
+  targetPort: number;
+  targetToken: string;
+  targetRoot: string;
+  targetPath?: string;
+  fileName: string;
+}): Promise<{ status: number; body: string }> {
+  return TlsTrustNative.bridgeFile(options);
+}
+
+export function onNativeTransferProgress(
+  expectedKind: 'download' | 'bridge',
+  onPercent: (percent: number) => void
+): Promise<PluginListenerHandle> {
+  return TlsTrustNative.addListener('transferProgress', (ev) => {
+    if (ev.kind === expectedKind && typeof ev.percent === 'number') {
+      onPercent(Math.max(0, Math.min(100, Math.round(ev.percent))));
+    }
+  });
+}
+
 export const nativeDesktopWs = {
+  startProxy: (ip: string, port: number, pathAndQuery: string) =>
+    TlsTrustNative.startDesktopProxy({ ip: ip.trim(), port, pathAndQuery }),
+  stopProxy: () => TlsTrustNative.stopDesktopProxy(),
   connect: (ip: string, port: number, pathAndQuery: string) =>
     TlsTrustNative.connectDesktopWs({ ip: ip.trim(), port, pathAndQuery }),
   send: (text: string) => TlsTrustNative.sendDesktopWs({ text }),
